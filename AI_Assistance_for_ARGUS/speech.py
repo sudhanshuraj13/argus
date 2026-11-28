@@ -62,38 +62,46 @@ class SpeechManager:
     @staticmethod
     def get_laptop_mic_index() -> Optional[int]:
         """
-        Find the index of the active physical microphone (e.g. Intel/Realtek Microphone Array).
+        Find the index of an active input-capable microphone (USB, Bluetooth/PipeWire, or built-in).
+        Only considers devices with maxInputChannels > 0 so output-only speakers are never selected.
         """
-        # 1. Check if explicitly set in config/environment
         from config import MICROPHONE_INDEX
         if MICROPHONE_INDEX is not None:
             return MICROPHONE_INDEX
 
-        # 2. Try fetching default input device info from top-level PyAudio
         try:
             import pyaudio
             p = pyaudio.PyAudio()
-            info = p.get_default_input_device_info()
-            p.terminate()
-            if info and "index" in info:
-                return int(info["index"])
+            try:
+                try:
+                    info = p.get_default_input_device_info()
+                    if info and int(info.get("maxInputChannels", 0)) > 0 and "index" in info:
+                        return int(info["index"])
+                except Exception:
+                    pass
+
+                input_devices = []
+                for idx in range(p.get_device_count()):
+                    try:
+                        dev = p.get_device_info_by_index(idx)
+                        if int(dev.get("maxInputChannels", 0)) > 0:
+                            input_devices.append((idx, str(dev.get("name", "")).lower()))
+                    except Exception:
+                        continue
+
+                for kw in ("usb", "pnp", "headset", "bluetooth", "bluez", "microphone", "pulse", "pipewire", "default"):
+                    for idx, name_lower in input_devices:
+                        if kw in name_lower:
+                            return idx
+
+                if input_devices:
+                    return input_devices[0][0]
+            finally:
+                p.terminate()
         except Exception:
             pass
 
-        # 3. Search microphone device names for USB / physical mics (Linux/Pi + Windows)
-        try:
-            mic_names = sr.Microphone.list_microphone_names()
-            for idx, name in enumerate(mic_names):
-                name_lower = name.lower()
-                if any(
-                    kw in name_lower
-                    for kw in ("usb", "pnp", "headset", "microphone array", "intel", "pulse", "pipewire")
-                ):
-                    return idx
-        except Exception:
-            pass
-
-        return 1 if sys.platform == "win32" else None  # Use system default ALSA/Pulse mic on Linux/Pi
+        return 1 if sys.platform == "win32" else None
 
 
     def _transcribe_groq(self, audio: sr.AudioData) -> Optional[str]:

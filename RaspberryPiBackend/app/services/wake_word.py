@@ -181,9 +181,9 @@ class WakeWordService:
                 # Short cooldown so speaker playback does not re-trigger mic
                 time.sleep(0.4)
 
-            except OSError:
+            except OSError as exc:
                 if not no_mic_logged:
-                    print("[WAKE WORD] No microphone detected — waiting for USB mic...")
+                    print(f"[WAKE WORD] No usable microphone detected ({exc}) — waiting for input device...")
                     no_mic_logged = True
                 calibrated = False
                 self._stop_event.wait(8.0)
