@@ -16,6 +16,7 @@ import sys
 import os
 import signal
 import tempfile
+import threading
 import subprocess
 import time
 import argparse
@@ -31,7 +32,7 @@ if sys.platform == "win32":
 import config
 
 from memory import MemoryManager
-from speech import SpeechManager, play_audio_bytes
+from speech import SpeechManager, detect_wake_chunk, extract_wake_command, play_audio_bytes
 from vision import VisionModule
 from assistant import AssistantEngine
 from yolo_detector import YOLODetector
@@ -361,19 +362,87 @@ def main():
 
     setup_gpio()
 
+    # ── Background "Hey ARGUS" Wake-Word Thread (0 API tokens) ──
+    stop_event = threading.Event()
+    interaction_lock = threading.Lock()
+
+    def _wake_word_loop():
+        import speech_recognition as sr
+
+        if hasattr(speech, "_get_vosk_model") and speech._get_vosk_model() is not None:
+            print("  🎤 Always-on 'Hey ARGUS' Vosk wake word active (0 API tokens)")
+        if hasattr(speech, "warm_up_piper_async"):
+            speech.warm_up_piper_async()
+
+        calibrated = False
+        no_mic_logged = False
+        while not stop_event.is_set():
+            if interaction_lock.locked():
+                stop_event.wait(0.2)
+                continue
+            try:
+                mic_idx = speech.get_laptop_mic_index()
+                mic_kwargs = {"device_index": mic_idx} if mic_idx is not None else {}
+                with sr.Microphone(**mic_kwargs) as source:
+                    no_mic_logged = False
+                    if not calibrated:
+                        speech.recognizer.adjust_for_ambient_noise(source, duration=0.5)
+                        if speech.recognizer.energy_threshold < 50:
+                            speech.recognizer.energy_threshold = 50
+                        calibrated = True
+                    try:
+                        audio = speech.recognizer.listen(source, timeout=2.0, phrase_time_limit=6.0)
+                    except sr.WaitTimeoutError:
+                        continue
+
+                matched, command = detect_wake_chunk(speech, audio)
+                if not matched:
+                    continue
+
+                print(f"\n🎤 [WAKE WORD] Matched 'Hey ARGUS' (command={command!r})")
+                with interaction_lock:
+                    if not command:
+                        speak(speech, "Yes?")
+                        time.sleep(0.25)
+                        follow_up, err = speech.listen()
+                        if err or not follow_up:
+                            speak(speech, "I didn't catch that.")
+                            continue
+                        sub_matched, sub_cmd = extract_wake_command(follow_up)
+                        command = sub_cmd if (sub_matched and sub_cmd) else follow_up
+
+                    response, intent, _extra, *metrics = assistant.process(command)
+                    print(f"  ✅ Intent: {intent} | 💬 Response: {response}")
+                    speak(speech, response)
+                time.sleep(0.4)
+            except OSError as exc:
+                speech.clear_mic_cache()
+                if not no_mic_logged:
+                    print(f"  ⚠️  [WAKE WORD] Microphone unavailable ({exc}) — waiting...")
+                    no_mic_logged = True
+                calibrated = False
+                stop_event.wait(5.0)
+            except Exception as exc:
+                print(f"  ⚠️  [WAKE WORD] Listener notice: {exc}")
+                stop_event.wait(2.0)
+
+    threading.Thread(target=_wake_word_loop, name="ARGUS-Headless-Wake", daemon=True).start()
+
     # ── Ready chime ──────────────────────────
     print("\n" + "─" * 50)
-    print("  🟢 ARGUS is READY (Hybrid: Voice AI + Offline YOLO Buttons)")
-    print(f"  Trigger: {'Multi-GPIO Buttons' if GPIO_AVAILABLE else 'Keyboard (Enter / c / o / t)'}")
+    print("  🟢 ARGUS is READY (Hybrid: 'Hey ARGUS' Voice AI + Offline YOLO Buttons)")
+    print(f"  Trigger: {'Pi GPIO (17/27/22/23) + Hey ARGUS' if GPIO_AVAILABLE else 'Keyboard (Enter / c / o / t) + Hey ARGUS'}")
+    print("  ℹ️  ESP32 Wi-Fi buttons (GPIO 12 OCR / 13 Currency / 14 Object)? Use './run_pi.sh backend' (port 8000).")
     print(f"  Time: {datetime.now().strftime('%I:%M %p')}")
     print("  Press Ctrl+C to exit")
     print("─" * 50)
 
-    speak(speech, "Argus is ready. Press the button and speak your command.")
+    speak(speech, "Argus is ready. Say Hey Argus or press a button.")
 
     # ── Graceful shutdown handler ────────────
     def shutdown(signum=None, frame=None):
         print("\n\n🔴 Shutting down ARGUS...")
+        stop_event.set()
         if GPIO_AVAILABLE:
             GPIO.cleanup()
         speak(speech, "Argus is shutting down. Goodbye.")
@@ -386,15 +455,16 @@ def main():
     while True:
         try:
             action = wait_for_trigger()
-            if action == "currency":
-                trigger_button_currency(yolo, vision, speech)
-            elif action == "objects":
-                trigger_button_objects(yolo, vision, speech)
-            elif action == "ocr":
-                trigger_button_ocr(yolo, vision, speech)
-            else:
-                # Voice / Main AI Assistant (LangGraph Multi-Agent)
-                run_interaction(assistant, speech)
+            with interaction_lock:
+                if action == "currency":
+                    trigger_button_currency(yolo, vision, speech)
+                elif action == "objects":
+                    trigger_button_objects(yolo, vision, speech)
+                elif action == "ocr":
+                    trigger_button_ocr(yolo, vision, speech)
+                else:
+                    # Voice / Main AI Assistant (LangGraph Multi-Agent)
+                    run_interaction(assistant, speech)
         except KeyboardInterrupt:
             shutdown()
         except Exception as e:

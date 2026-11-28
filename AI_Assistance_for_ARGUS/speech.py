@@ -11,6 +11,7 @@ import ctypes
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,8 +31,81 @@ from openai import OpenAI
 from config import (
     TTS_ENGINE, TTS_VOICE, TTS_RATE, TTS_VOLUME, LISTEN_TIMEOUT, PHRASE_TIME_LIMIT,
     ENERGY_THRESHOLD, GROQ_API_KEY, GROQ_BASE_URL, WHISPER_MODEL,
-    VOSK_MODEL_DIR, VOSK_MODEL_NAME, PIPER_MODEL_DIR, PIPER_VOICE_MODEL,
+    WAKE_WORD_ENGINE, VOSK_MODEL_DIR, VOSK_MODEL_NAME, PIPER_MODEL_DIR, PIPER_VOICE_MODEL,
 )
+
+# Matches "hey argus" plus common Whisper/Vosk phonetic variants
+_WAKE_WORDS = (
+    r"(?:argus|agus|argo|arghus|august|arkus|argos|arcus|argas|"
+    r"are\s+gus|our\s+gus|our\s+guess|are\s+gas|or\s+gus)"
+)
+_WAKE_PATTERN = re.compile(
+    rf"^\s*(?:hey|hi|ok|okay|yo|hello|a)\s*[,.!?;:\-]?\s*{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def extract_wake_command(transcript: str) -> Tuple[bool, str]:
+    """
+    Check whether transcript starts with the 'Hey ARGUS' wake phrase.
+    Returns (matched, remaining_command).
+    """
+    if not transcript:
+        return False, ""
+    clean = transcript.strip()
+    match = _WAKE_PATTERN.match(clean)
+    if match:
+        return True, match.group(1).strip()
+
+    # Also allow wake phrase appearing slightly after leading filler noise
+    inline = re.search(
+        rf"\b(?:hey|hi|ok|okay)\s+{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
+        clean,
+        re.IGNORECASE,
+    )
+    if inline:
+        return True, inline.group(1).strip()
+    return False, ""
+
+
+def detect_wake_chunk(speech_mgr, audio, engine_mode: str = WAKE_WORD_ENGINE) -> Tuple[bool, str]:
+    """
+    Detect 'Hey ARGUS' using zero-token local offline STT (Vosk) first,
+    avoiding Groq Whisper API quota burn on background noise/speech.
+    Returns (wake_matched, command_text).
+    """
+    mode = (engine_mode or "vosk").lower().strip()
+
+    # 1. Zero-token local offline Vosk wake-word detection (default)
+    if mode != "cloud" and hasattr(speech_mgr, "transcribe_vosk"):
+        local_text = speech_mgr.transcribe_vosk(audio)
+        if local_text:
+            matched, cmd = extract_wake_command(local_text)
+            if not matched:
+                return False, ""
+
+            if cmd and len(cmd.split()) >= 2 and mode != "local":
+                groq_text = speech_mgr._transcribe_groq(audio)
+                if groq_text:
+                    g_matched, g_cmd = extract_wake_command(groq_text)
+                    if g_matched and g_cmd:
+                        return True, g_cmd
+            return True, cmd
+        if getattr(speech_mgr, "_vosk_model", None) is not None:
+            return False, ""
+
+    # 2. Explicit cloud mode (Groq Whisper directly)
+    if mode == "cloud" and getattr(speech_mgr, "groq_client", None):
+        groq_text = speech_mgr._transcribe_groq(audio)
+        if groq_text:
+            return extract_wake_command(groq_text)
+
+    # 3. Free fallback when Vosk isn't available yet: Google Web Speech (0 Groq tokens)
+    try:
+        g_text = speech_mgr.recognizer.recognize_google(audio).strip()
+        return extract_wake_command(g_text)
+    except Exception:
+        return False, ""
 
 
 def _piper_voice_urls(voice_id: str) -> Tuple[str, str]:
@@ -175,43 +249,65 @@ class SpeechManager:
 
     # ── Speech-to-Text ───────────────────────────────────
 
-    @staticmethod
-    def get_laptop_mic_index() -> Optional[int]:
+    _mic_cache_idx: Optional[int] = None
+    _mic_cache_ts: float = 0.0
+
+    @classmethod
+    def clear_mic_cache(cls) -> None:
+        cls._mic_cache_idx = None
+        cls._mic_cache_ts = 0.0
+
+    @classmethod
+    def get_laptop_mic_index(cls) -> Optional[int]:
         """
         Find the index of an active input-capable microphone (USB, Bluetooth/PipeWire, or built-in).
         Only considers devices with maxInputChannels > 0 so output-only speakers are never selected.
+        Cached briefly so PortAudio doesn't re-probe ALSA PCM aliases every listen cycle.
         """
         from config import MICROPHONE_INDEX
         if MICROPHONE_INDEX is not None:
             return MICROPHONE_INDEX
 
+        if cls._mic_cache_idx is not None and (time.time() - cls._mic_cache_ts) < 15.0:
+            return cls._mic_cache_idx
+
         try:
             import pyaudio
             p = pyaudio.PyAudio()
             try:
+                chosen: Optional[int] = None
                 try:
                     info = p.get_default_input_device_info()
                     if info and int(info.get("maxInputChannels", 0)) > 0 and "index" in info:
-                        return int(info["index"])
+                        chosen = int(info["index"])
                 except Exception:
                     pass
 
-                input_devices = []
-                for idx in range(p.get_device_count()):
-                    try:
-                        dev = p.get_device_info_by_index(idx)
-                        if int(dev.get("maxInputChannels", 0)) > 0:
-                            input_devices.append((idx, str(dev.get("name", "")).lower()))
-                    except Exception:
-                        continue
+                if chosen is None:
+                    input_devices = []
+                    for idx in range(p.get_device_count()):
+                        try:
+                            dev = p.get_device_info_by_index(idx)
+                            if int(dev.get("maxInputChannels", 0)) > 0:
+                                input_devices.append((idx, str(dev.get("name", "")).lower()))
+                        except Exception:
+                            continue
 
-                for kw in ("usb", "pnp", "headset", "bluetooth", "bluez", "microphone", "pulse", "pipewire", "default"):
-                    for idx, name_lower in input_devices:
-                        if kw in name_lower:
-                            return idx
+                    for kw in ("usb", "pnp", "headset", "bluetooth", "bluez", "microphone", "pulse", "pipewire", "default"):
+                        for idx, name_lower in input_devices:
+                            if kw in name_lower:
+                                chosen = idx
+                                break
+                        if chosen is not None:
+                            break
 
-                if input_devices:
-                    return input_devices[0][0]
+                    if chosen is None and input_devices:
+                        chosen = input_devices[0][0]
+
+                if chosen is not None:
+                    cls._mic_cache_idx = chosen
+                    cls._mic_cache_ts = time.time()
+                    return chosen
             finally:
                 p.terminate()
         except Exception:

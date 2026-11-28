@@ -117,6 +117,7 @@ def check_wake_word_and_vision_config() -> None:
     sys.path.insert(0, str(AI_DIR))
     from app.services.wake_word import WakeWordService, extract_wake_command
     import config as ai_cfg
+    import speech as ai_speech
 
     matched, cmd = extract_wake_command("Hey ARGUS, describe the scene!")
     assert matched and cmd == "describe the scene!", (matched, cmd)
@@ -147,6 +148,7 @@ def check_wake_word_and_vision_config() -> None:
     w_matched2, w_cmd2 = svc._transcribe_wake_chunk(fake_speech, MagicMock())
     assert w_matched2 and w_cmd2 == ""
     assert fake_speech._transcribe_groq.call_count == 0
+    assert extract_wake_command is ai_speech.extract_wake_command
 
     # Verify 0-token fast-path intent classification skips router LLM
     from assistant import AssistantEngine
@@ -169,7 +171,6 @@ def check_wake_word_and_vision_config() -> None:
     import io
     import wave
     from unittest.mock import patch
-    import speech as ai_speech
     from app.services.voice import VoiceEngine
 
     onnx_url, json_url = ai_speech._piper_voice_urls("en_US-lessac-medium")

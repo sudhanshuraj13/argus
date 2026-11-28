@@ -1,45 +1,19 @@
 from __future__ import annotations
 
-import re
+import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Tuple
 
 from app.core.config import settings
 
-# Matches "hey argus" plus common Whisper/Vosk phonetic variants
-_WAKE_WORDS = (
-    r"(?:argus|agus|argo|arghus|august|arkus|argos|arcus|argas|"
-    r"are\s+gus|our\s+gus|our\s+guess|are\s+gas|or\s+gus)"
-)
-_WAKE_PATTERN = re.compile(
-    rf"^\s*(?:hey|hi|ok|okay|yo|hello|a)\s*[,.!?;:\-]?\s*{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
-    re.IGNORECASE,
-)
+AI_ASSISTANCE_DIR = Path(__file__).resolve().parents[3] / "AI_Assistance_for_ARGUS"
+if str(AI_ASSISTANCE_DIR) not in sys.path:
+    sys.path.insert(0, str(AI_ASSISTANCE_DIR))
 
-
-def extract_wake_command(transcript: str) -> Tuple[bool, str]:
-    """
-    Check whether transcript starts with the 'Hey ARGUS' wake phrase.
-    Returns (matched, remaining_command).
-    """
-    if not transcript:
-        return False, ""
-    clean = transcript.strip()
-    match = _WAKE_PATTERN.match(clean)
-    if match:
-        return True, match.group(1).strip()
-
-    # Also allow wake phrase appearing slightly after leading filler noise
-    inline = re.search(
-        rf"\b(?:hey|hi|ok|okay)\s+{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
-        clean,
-        re.IGNORECASE,
-    )
-    if inline:
-        return True, inline.group(1).strip()
-    return False, ""
+from speech import detect_wake_chunk, extract_wake_command  # noqa: E402,F401
 
 
 def process_voice_command(command: str) -> dict:
@@ -96,46 +70,8 @@ class WakeWordService:
         self._stop_event.set()
 
     def _transcribe_wake_chunk(self, speech_mgr, audio) -> Tuple[bool, str]:
-        """
-        Detect 'Hey ARGUS' using zero-token local offline STT (Vosk) first,
-        avoiding Groq Whisper API quota burn on background noise/speech.
-        Returns (wake_matched, command_text).
-        """
-        engine_mode = settings.wake_word_engine.lower().strip()
-
-        # 1. Zero-token local offline Vosk wake-word detection (default)
-        if engine_mode != "cloud" and hasattr(speech_mgr, "transcribe_vosk"):
-            local_text = speech_mgr.transcribe_vosk(audio)
-            if local_text:
-                matched, cmd = extract_wake_command(local_text)
-                if not matched:
-                    return False, ""
-
-                # Refine full single-breath command via Groq Whisper ONLY if extra words were spoken
-                # and local-only mode wasn't explicitly forced.
-                if cmd and len(cmd.split()) >= 2 and engine_mode != "local":
-                    groq_text = speech_mgr._transcribe_groq(audio)
-                    if groq_text:
-                        g_matched, g_cmd = extract_wake_command(groq_text)
-                        if g_matched and g_cmd:
-                            return True, g_cmd
-                return True, cmd
-            # Vosk ran locally and heard no speech -> reject with 0 cloud tokens
-            if speech_mgr._vosk_model is not None:
-                return False, ""
-
-        # 2. If explicitly forced to cloud mode, use Groq Whisper directly
-        if engine_mode == "cloud" and getattr(speech_mgr, "groq_client", None):
-            groq_text = speech_mgr._transcribe_groq(audio)
-            if groq_text:
-                return extract_wake_command(groq_text)
-
-        # 3. Free fallback when Vosk isn't available yet: Google Web Speech (0 Groq tokens)
-        try:
-            g_text = speech_mgr.recognizer.recognize_google(audio).strip()
-            return extract_wake_command(g_text)
-        except Exception:
-            return False, ""
+        """Delegate zero-token wake-word detection to shared speech module."""
+        return detect_wake_chunk(speech_mgr, audio, engine_mode=settings.wake_word_engine)
 
     def _listen_loop(self) -> None:
         import speech_recognition as sr
@@ -205,6 +141,7 @@ class WakeWordService:
                 time.sleep(0.4)
 
             except OSError as exc:
+                speech_mgr.clear_mic_cache()
                 if not no_mic_logged:
                     print(f"[WAKE WORD] No usable microphone detected ({exc}) — waiting for input device...")
                     no_mic_logged = True
