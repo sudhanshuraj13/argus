@@ -369,8 +369,8 @@ def main():
     def _wake_word_loop():
         import speech_recognition as sr
 
-        if hasattr(speech, "_get_vosk_model") and speech._get_vosk_model() is not None:
-            print("  🎤 Always-on 'Hey ARGUS' Vosk wake word active (0 API tokens)")
+        if hasattr(speech, "warm_up_vosk_async"):
+            speech.warm_up_vosk_async()
         if hasattr(speech, "warm_up_piper_async"):
             speech.warm_up_piper_async()
 
@@ -383,19 +383,28 @@ def main():
             try:
                 mic_idx = speech.get_laptop_mic_index()
                 mic_kwargs = {"device_index": mic_idx} if mic_idx is not None else {}
+                matched = False
+                command = ""
+
                 with sr.Microphone(**mic_kwargs) as source:
                     no_mic_logged = False
                     if not calibrated:
                         speech.recognizer.adjust_for_ambient_noise(source, duration=0.5)
-                        if speech.recognizer.energy_threshold < 50:
-                            speech.recognizer.energy_threshold = 50
+                        speech.recognizer.energy_threshold = max(
+                            50, min(speech.recognizer.energy_threshold, 600)
+                        )
                         calibrated = True
-                    try:
-                        audio = speech.recognizer.listen(source, timeout=2.0, phrase_time_limit=6.0)
-                    except sr.WaitTimeoutError:
-                        continue
 
-                matched, command = detect_wake_chunk(speech, audio)
+                    while not stop_event.is_set() and not interaction_lock.locked():
+                        try:
+                            audio = speech.recognizer.listen(source, timeout=2.0, phrase_time_limit=6.0)
+                        except sr.WaitTimeoutError:
+                            continue
+
+                        matched, command = detect_wake_chunk(speech, audio)
+                        if matched:
+                            break
+
                 if not matched:
                     continue
 

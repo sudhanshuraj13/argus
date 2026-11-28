@@ -83,10 +83,9 @@ class WakeWordService:
             print("[WAKE WORD] SpeechManager unavailable — wake word disabled.")
             return
 
-        # Pre-warm local 0-token Vosk model and open-source Piper neural voice in background
-        if settings.wake_word_engine.lower().strip() != "cloud" and hasattr(speech_mgr, "_get_vosk_model"):
-            if speech_mgr._get_vosk_model() is not None:
-                print("[WAKE WORD] Local offline Vosk detector active (0 API tokens used while listening)")
+        # Pre-warm local 0-token Vosk model and open-source Piper neural voice in background (non-blocking)
+        if settings.wake_word_engine.lower().strip() != "cloud" and hasattr(speech_mgr, "warm_up_vosk_async"):
+            speech_mgr.warm_up_vosk_async()
         if hasattr(speech_mgr, "warm_up_piper_async"):
             speech_mgr.warm_up_piper_async()
 
@@ -94,10 +93,16 @@ class WakeWordService:
         calibrated = False
 
         while not self._stop_event.is_set():
+            if ai_assistant._trigger_lock.locked():
+                self._stop_event.wait(0.2)
+                continue
             try:
                 mic_idx = speech_mgr.get_laptop_mic_index()
                 mic_kwargs = {"device_index": mic_idx} if mic_idx is not None else {}
+                command = ""
+                matched = False
 
+                # Keep PipeWire/Bluetooth mic stream open across silent intervals to avoid SCO reconnect glitches
                 with sr.Microphone(**mic_kwargs) as source:
                     if no_mic_logged:
                         print("[WAKE WORD] Microphone connected — resuming 'Hey ARGUS' listener.")
@@ -105,20 +110,25 @@ class WakeWordService:
 
                     if not calibrated:
                         speech_mgr.recognizer.adjust_for_ambient_noise(source, duration=0.5)
-                        if speech_mgr.recognizer.energy_threshold < 50:
-                            speech_mgr.recognizer.energy_threshold = 50
+                        speech_mgr.recognizer.energy_threshold = max(
+                            50, min(speech_mgr.recognizer.energy_threshold, 600)
+                        )
                         calibrated = True
 
-                    try:
-                        audio = speech_mgr.recognizer.listen(
-                            source,
-                            timeout=2.0,
-                            phrase_time_limit=6.0,
-                        )
-                    except sr.WaitTimeoutError:
-                        continue
+                    while not self._stop_event.is_set() and not ai_assistant._trigger_lock.locked():
+                        try:
+                            audio = speech_mgr.recognizer.listen(
+                                source,
+                                timeout=2.0,
+                                phrase_time_limit=6.0,
+                            )
+                        except sr.WaitTimeoutError:
+                            continue
 
-                matched, command = self._transcribe_wake_chunk(speech_mgr, audio)
+                        matched, command = self._transcribe_wake_chunk(speech_mgr, audio)
+                        if matched:
+                            break
+
                 if not matched:
                     continue
 

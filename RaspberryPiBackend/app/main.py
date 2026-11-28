@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import socket
 from typing import Any
 
 from fastapi import FastAPI
@@ -37,6 +38,14 @@ def create_app() -> FastAPI:
 
             wake_word_service.start()
         print("ARGUS backend started")
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect(("8.8.8.8", 80))
+            lan_ip = sock.getsockname()[0]
+            sock.close()
+            print(f"Pi LAN IP: {lan_ip} (ESP32 button target: http://{lan_ip}:{settings.port}/ai/trigger/{{ocr,currency,object}})")
+        except Exception:
+            pass
         print(f"Object model path: {settings.object_model_path}")
         print(f"Currency model path: {settings.currency_model_path}")
 

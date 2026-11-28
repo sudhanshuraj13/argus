@@ -36,11 +36,11 @@ from config import (
 
 # Matches "hey argus" plus common Whisper/Vosk phonetic variants
 _WAKE_WORDS = (
-    r"(?:argus|agus|argo|arghus|august|arkus|argos|arcus|argas|"
-    r"are\s+gus|our\s+gus|our\s+guess|are\s+gas|or\s+gus)"
+    r"(?:argus|agus|argo|arghus|august|arkus|argos|arcus|argas|aargus|orgus|"
+    r"argues|argue|are\s+gus|our\s+gus|our\s+guess|are\s+guess|i\s+guess|a\s+guess|are\s+gas|or\s+gus)"
 )
 _WAKE_PATTERN = re.compile(
-    rf"^\s*(?:hey|hi|ok|okay|yo|hello|a)\s*[,.!?;:\-]?\s*{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
+    rf"^\s*(?:hey|hi|he|ok|okay|yo|hello|a)\s*[,.!?;:\-]?\s*{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
     re.IGNORECASE,
 )
 
@@ -59,7 +59,7 @@ def extract_wake_command(transcript: str) -> Tuple[bool, str]:
 
     # Also allow wake phrase appearing slightly after leading filler noise
     inline = re.search(
-        rf"\b(?:hey|hi|ok|okay)\s+{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
+        rf"\b(?:hey|hi|he|ok|okay)\s+{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
         clean,
         re.IGNORECASE,
     )
@@ -80,6 +80,7 @@ def detect_wake_chunk(speech_mgr, audio, engine_mode: str = WAKE_WORD_ENGINE) ->
     if mode != "cloud" and hasattr(speech_mgr, "transcribe_vosk"):
         local_text = speech_mgr.transcribe_vosk(audio)
         if local_text:
+            print(f"[WAKE WORD] Vosk heard: {local_text!r}")
             matched, cmd = extract_wake_command(local_text)
             if not matched:
                 return False, ""
@@ -103,6 +104,8 @@ def detect_wake_chunk(speech_mgr, audio, engine_mode: str = WAKE_WORD_ENGINE) ->
     # 3. Free fallback when Vosk isn't available yet: Google Web Speech (0 Groq tokens)
     try:
         g_text = speech_mgr.recognizer.recognize_google(audio).strip()
+        if g_text:
+            print(f"[WAKE WORD] Google STT heard: {g_text!r}")
         return extract_wake_command(g_text)
     except Exception:
         return False, ""
@@ -166,10 +169,10 @@ def play_audio_bytes(audio_bytes: bytes, suffix: str = ".wav", volume: int = TTS
 
             for cmd in players:
                 try:
-                    res = subprocess.run([*cmd, tmp_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    res = subprocess.run([*cmd, tmp_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
                     if res.returncode == 0:
                         return True
-                except FileNotFoundError:
+                except (FileNotFoundError, subprocess.TimeoutExpired):
                     continue
         elif sys.platform == "win32":
             if suffix == ".wav":
@@ -240,6 +243,7 @@ class SpeechManager:
         self._vosk_lock = threading.Lock()
         self._vosk_model = None
         self._vosk_last_fail = 0.0
+        self._vosk_downloading = False
 
         # Shared lazy open-source Piper neural TTS state (offline human-like voice)
         self._piper_lock = threading.Lock()
@@ -318,8 +322,25 @@ class SpeechManager:
 
     # ── Local Offline Vosk STT (0 Tokens) ───────────────────
 
-    def _get_vosk_model(self):
-        """Lazily download (if needed) and load the lightweight local Vosk model."""
+    def warm_up_vosk_async(self) -> None:
+        """Download and load the offline Vosk model in a background thread without blocking wake word."""
+        if self._vosk_model is not None or self._vosk_downloading:
+            return
+        if (time.time() - self._vosk_last_fail) < 300.0:
+            return
+        self._vosk_downloading = True
+
+        def _worker():
+            try:
+                if self._get_vosk_model(allow_download=True) is not None:
+                    print("[WAKE WORD] Local offline Vosk detector active (0 API tokens used while listening)")
+            finally:
+                self._vosk_downloading = False
+
+        threading.Thread(target=_worker, name="ARGUS-Vosk-Warmup", daemon=True).start()
+
+    def _get_vosk_model(self, allow_download: bool = False):
+        """Load the lightweight local Vosk model (downloading only when allow_download=True)."""
         if self._vosk_model is not None:
             return self._vosk_model
 
@@ -339,6 +360,8 @@ class SpeechManager:
 
             model_dir = Path(VOSK_MODEL_DIR)
             if not (model_dir / "conf").exists():
+                if not allow_download:
+                    return None
                 models_root = model_dir.parent
                 models_root.mkdir(parents=True, exist_ok=True)
                 url = f"https://alphacephei.com/vosk/models/{VOSK_MODEL_NAME}.zip"
@@ -376,8 +399,9 @@ class SpeechManager:
 
     def transcribe_vosk(self, audio: sr.AudioData) -> Optional[str]:
         """Transcribe AudioData 100% locally using Vosk (0 API tokens / 0 internet)."""
-        model = self._get_vosk_model()
+        model = self._get_vosk_model(allow_download=False)
         if model is None:
+            self.warm_up_vosk_async()
             return None
 
         try:

@@ -74,10 +74,11 @@ class VoiceEngine:
                             [cmd, "-s", "155", "-g", "3", "-p", "48", "-a", "180", text],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
+                            timeout=15,
                         )
                         if res.returncode == 0:
                             return
-                    except FileNotFoundError:
+                    except (FileNotFoundError, subprocess.TimeoutExpired):
                         continue
 
             if self._engine is None and sys.platform != "linux":
