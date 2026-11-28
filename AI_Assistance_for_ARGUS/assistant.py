@@ -26,6 +26,7 @@ from config import (
     ASSISTANT_SYSTEM_PROMPT,
     GROQ_API_KEY,
     GROQ_BASE_URL,
+    GROQ_ROUTER_MODEL,
     GROQ_TEXT_MODEL,
     KIMI_API_KEY,
     KIMI_BASE_URL,
@@ -105,7 +106,11 @@ class AssistantEngine:
         if not self.client:
             print("[AssistantEngine] Warning: No valid LLM client configured (GROQ_API_KEY / KIMI_API_KEY missing).")
 
-        # Initialize dedicated fast-path router client if specified
+        # Initialize dedicated fast-path router client if specified (or Groq router default)
+        if not router_model and GROQ_API_KEY and base_url == GROQ_BASE_URL:
+            router_model = GROQ_ROUTER_MODEL
+            router_base_url = GROQ_BASE_URL
+
         self.router_client = self.client
         if router_model and api_key:
             try:
@@ -114,7 +119,7 @@ class AssistantEngine:
                     base_url=router_base_url or base_url,
                     model=router_model,
                     temperature=0,
-                    request_timeout=1.5,
+                    request_timeout=3.0,
                 )
                 print(f"[AssistantEngine] Fast-path router model active: {router_model}")
             except Exception as e:
@@ -166,6 +171,22 @@ class AssistantEngine:
             return "time"
         if any(k in q_lower for k in ["what date is it", "today's date", "what is today's date", "which day is today"]):
             return "date"
+
+        # Fast-path 3: Scene description commands (0ms instant route)
+        if any(
+            k in q_lower
+            for k in (
+                "describe the scene",
+                "describe scene",
+                "describe my surroundings",
+                "describe surroundings",
+                "what is around me",
+                "what is ahead",
+                "what's ahead",
+                "what do you see",
+            )
+        ):
+            return "scene"
 
         prompt = ChatPromptTemplate.from_messages([
             ("system",
@@ -283,8 +304,9 @@ class AssistantEngine:
                 ("system", ASSISTANT_SYSTEM_PROMPT),
                 ("human", prompt),
             ]
-            response = self.client.invoke(messages, max_tokens=40, temperature=0.5)
-            answer = response.content.strip()
+            response = self.client.invoke(messages, max_tokens=120, temperature=0.5)
+            raw = str(response.content or "")
+            answer = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
             if answer:
                 return answer
         except Exception as e:

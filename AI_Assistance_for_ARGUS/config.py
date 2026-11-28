@@ -34,9 +34,10 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3-turbo")
 # ──────────────────────────────────────────────
 # Model Configuration
 # ──────────────────────────────────────────────
-KIMI_TEXT_MODEL = os.getenv("KIMI_TEXT_MODEL", "meta/llama-3.3-70b-instruct")
+KIMI_TEXT_MODEL = os.getenv("KIMI_TEXT_MODEL", "qwen/qwen3.8-27b")
 KIMI_VISION_MODEL = os.getenv("KIMI_VISION_MODEL", "qwen/qwen3.8-27b")
-GROQ_TEXT_MODEL = os.getenv("GROQ_TEXT_MODEL", "llama-3.3-70b-versatile")
+GROQ_TEXT_MODEL = os.getenv("GROQ_TEXT_MODEL", "qwen/qwen3.8-27b")
+GROQ_ROUTER_MODEL = os.getenv("GROQ_ROUTER_MODEL", "openai/gpt-oss-20b")
 GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 
 # ──────────────────────────────────────────────

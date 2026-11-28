@@ -173,7 +173,8 @@ class WakeWordService:
                         if err or not follow_up:
                             ai_assistant._speak_response("I didn't catch that.")
                             continue
-                        command = follow_up
+                        sub_matched, sub_cmd = extract_wake_command(follow_up)
+                        command = sub_cmd if (sub_matched and sub_cmd) else follow_up
 
                     print(f"[WAKE WORD] Executing command: '{command}'")
                     process_voice_command(command)
