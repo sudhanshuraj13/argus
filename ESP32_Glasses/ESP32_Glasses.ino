@@ -46,6 +46,7 @@
 #include "soc/soc.h"           // disable brownout detector
 #include "soc/rtc_cntl_reg.h"  // disable brownout detector
 #include <WiFi.h>
+#include <ESPmDNS.h>
 
 // =====================================================================
 // 1. USER CONFIG  ------------------------------------------------------
@@ -53,12 +54,12 @@
 #define WIFI_SSID       "Poco M7 Pro"
 #define WIFI_PASSWORD   "gurkirat1234"
 
-// Set to true for a fixed/static IP on your local network (recommended).
-// Set to false to just use whatever IP your router assigns via DHCP.
+// Leave false (recommended): DHCP + mDNS ("http://argus-cam.local") works on any Wi-Fi/hotspot.
+// Set true only if you want a fixed IP on a router whose subnet never changes.
 #define USE_STATIC_IP   false
 
-//IPAddress local_IP(192, 168, 1, 184);   // <- pick a free IP on your LAN
-//IPAddress gateway(192, 168, 1, 1);      // <- your router's IP
+//IPAddress local_IP(10, 136, 50, 202);
+//IPAddress gateway(10, 136, 50, 101);
 //IPAddress subnet(255, 255, 255, 0);
 //IPAddress primaryDNS(8, 8, 8, 8);
 //IPAddress secondaryDNS(8, 8, 4, 4);
@@ -221,6 +222,7 @@ static esp_err_t capture_handler(httpd_req_t *req) {
   }
 
   httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "X-ARGUS-Device", "esp32-cam");
   httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
@@ -330,6 +332,13 @@ bool initWiFi() {
 
   Serial.print("[wifi] connected, IP address: ");
   Serial.println(WiFi.localIP());
+
+  if (MDNS.begin("argus-cam")) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.println("[mdns] Active: http://argus-cam.local");
+  } else {
+    Serial.println("[mdns] Failed to start mDNS responder");
+  }
   return true;
 }
 
@@ -406,6 +415,7 @@ void setup() {
 
   Serial.print("Ready! Open: http://");
   Serial.println(WiFi.localIP());
+  Serial.println("  mDNS      -> http://argus-cam.local");
   Serial.println("  /         -> demo page");
   Serial.println("  :81/stream-> live MJPEG stream");
   Serial.println("  /capture  -> single JPEG snapshot");

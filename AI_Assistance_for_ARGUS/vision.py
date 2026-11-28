@@ -10,11 +10,14 @@ Supports two capture sources (auto-detected):
 Cross-platform: Windows (DirectShow), Linux/Pi (V4L2), macOS (AVFoundation).
 """
 
-import io
-import sys
-import time
 import base64
+import io
+import ipaddress
+import socket
+import sys
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from PIL import Image
 from typing import Optional, Tuple
 from openai import OpenAI
@@ -76,8 +79,12 @@ class VisionModule:
         self.client = OpenAI(api_key=api_key, base_url=base_url)
         self.model_name = model_name
         self.scene_prompt = SCENE_PROMPT
-        self.esp32_url = esp32_url.rstrip("/") if esp32_url else ""
-        self._use_esp32 = bool(self.esp32_url)
+        raw_url = esp32_url.strip().rstrip("/") if esp32_url else ""
+        self._configured_esp32_url = raw_url
+        self._use_esp32 = bool(raw_url)
+        self.esp32_url = "" if raw_url.lower() == "auto" else raw_url
+        self._last_discovery_time = 0.0
+        self._discovery_lock = threading.Lock()
 
         if self._use_esp32 and not REQUESTS_AVAILABLE:
             raise ImportError(
@@ -114,10 +121,17 @@ class VisionModule:
 
     def _background_frame_fetcher(self) -> None:
         """Continuously cache latest frame from ESP32-CAM into RAM for 0ms access."""
-        capture_url = f"{self.esp32_url}/capture"
         http_client = self.session if self.session else _requests
+        consecutive_failures = 0
 
         while self._bg_running:
+            if not self.esp32_url:
+                self._refresh_esp32_url()
+                if not self.esp32_url:
+                    time.sleep(2.0)
+                    continue
+
+            capture_url = f"{self.esp32_url}/capture"
             try:
                 resp = http_client.get(capture_url, timeout=(2.5, 4.5))
                 if resp.status_code == 200 and len(resp.content) > 100:
@@ -125,14 +139,37 @@ class VisionModule:
                     with self._frame_lock:
                         self._latest_frame = img
                         self._last_frame_time = time.time()
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
                 time.sleep(ESP32_POLL_INTERVAL)
             except Exception:
+                consecutive_failures += 1
+                if consecutive_failures >= 5:
+                    self._refresh_esp32_url()
+                    consecutive_failures = 0
                 time.sleep(1.0)
 
-    # ── ESP32-CAM Direct Capture ─────────────────────────
+    # ── ESP32-CAM Auto-Discovery & Direct Capture ────────
 
     _ESP32_MAX_RETRIES = 2
     _ESP32_RETRY_DELAY = 0.5
+
+    def _refresh_esp32_url(self, force: bool = False) -> str:
+        """Resolve ESP32-CAM via mDNS (argus-cam.local) or /24 LAN scan, throttled."""
+        with self._discovery_lock:
+            now = time.time()
+            if not force and (now - self._last_discovery_time) < 10.0:
+                return self.esp32_url
+            self._last_discovery_time = now
+
+            preferred = "" if self._configured_esp32_url.lower() == "auto" else self._configured_esp32_url
+            found = self.discover_esp32(preferred_url=preferred)
+            if found:
+                if found != self.esp32_url:
+                    print(f"    [Vision] Discovered ESP32-CAM at {found}")
+                self.esp32_url = found
+            return self.esp32_url
 
     def capture_esp32(self) -> Image.Image:
         """
@@ -144,41 +181,109 @@ class VisionModule:
             if self._latest_frame is not None and (time.time() - self._last_frame_time) < 15.0:
                 return self._latest_frame
 
-        capture_url = f"{self.esp32_url}/capture"
-        http_client = self.session if self.session else _requests
-        last_error = None
+        if not self.esp32_url:
+            self._refresh_esp32_url(force=True)
 
-        for attempt in range(1, self._ESP32_MAX_RETRIES + 1):
-            try:
-                resp = http_client.get(capture_url, timeout=(3.0, 6.0))
-                resp.raise_for_status()
-                if len(resp.content) > 100:
-                    img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-                    with self._frame_lock:
-                        self._latest_frame = img
-                        self._last_frame_time = time.time()
-                    return img
-            except (_requests.ConnectionError, _requests.Timeout, OSError) as e:
-                last_error = e
-                if attempt < self._ESP32_MAX_RETRIES:
-                    time.sleep(self._ESP32_RETRY_DELAY)
-            except Exception as e:
-                raise RuntimeError(f"ESP32-CAM capture failed: {e}")
+        http_client = self.session if self.session else _requests
+
+        for rediscover in (False, True):
+            if rediscover:
+                self._refresh_esp32_url(force=True)
+            if not self.esp32_url:
+                continue
+
+            capture_url = f"{self.esp32_url}/capture"
+            for attempt in range(1, self._ESP32_MAX_RETRIES + 1):
+                try:
+                    resp = http_client.get(capture_url, timeout=(3.0, 6.0))
+                    resp.raise_for_status()
+                    if len(resp.content) > 100:
+                        img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+                        with self._frame_lock:
+                            self._latest_frame = img
+                            self._last_frame_time = time.time()
+                        return img
+                except (_requests.ConnectionError, _requests.Timeout, OSError):
+                    if attempt < self._ESP32_MAX_RETRIES:
+                        time.sleep(self._ESP32_RETRY_DELAY)
+                except Exception as e:
+                    raise RuntimeError(f"ESP32-CAM capture failed: {e}")
 
         raise RuntimeError(
-            f"Cannot connect to ESP32-CAM at {capture_url}. "
-            "Please check that the glasses camera is powered on and connected to the network."
+            "Cannot connect to ESP32-CAM (tried mDNS argus-cam.local and LAN discovery). "
+            "Please check that the glasses camera is powered on and connected to the same Wi-Fi."
         )
 
+    @staticmethod
+    def _get_local_ipv4() -> Optional[str]:
+        """Return this machine's active LAN IPv4 address without sending network traffic."""
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect(("8.8.8.8", 80))
+            ip = sock.getsockname()[0]
+            sock.close()
+            return ip
+        except Exception:
+            try:
+                ip = socket.gethostbyname(socket.gethostname())
+                return None if ip.startswith("127.") else ip
+            except Exception:
+                return None
+
+    @classmethod
+    def discover_esp32(cls, preferred_url: str = "") -> Optional[str]:
+        """Find ESP32-CAM via preferred URL, mDNS (argus-cam.local), or parallel /24 scan."""
+        if not REQUESTS_AVAILABLE:
+            return None
+
+        candidates = []
+        if preferred_url and preferred_url.lower() != "auto":
+            candidates.append(preferred_url.rstrip("/"))
+        if "http://argus-cam.local" not in candidates:
+            candidates.append("http://argus-cam.local")
+
+        for url in candidates:
+            if cls.check_esp32(url):
+                return url
+
+        local_ip = cls._get_local_ipv4()
+        if not local_ip:
+            return None
+
+        network = ipaddress.ip_network(f"{local_ip}/24", strict=False)
+        hosts = [str(host) for host in network.hosts() if str(host) != local_ip]
+
+        def _probe(ip: str) -> Optional[Tuple[int, str]]:
+            url = f"http://{ip}"
+            try:
+                resp = _requests.get(f"{url}/capture", timeout=(0.35, 0.5))
+                ctype = resp.headers.get("Content-Type", "")
+                if resp.status_code == 200 and "image/jpeg" in ctype and len(resp.content) > 100:
+                    priority = 0 if resp.headers.get("X-ARGUS-Device") == "esp32-cam" else 1
+                    return (priority, url)
+            except Exception:
+                pass
+            return None
+
+        matches = []
+        with ThreadPoolExecutor(max_workers=64) as pool:
+            for hit in pool.map(_probe, hosts):
+                if hit is not None:
+                    matches.append(hit)
+
+        if not matches:
+            return None
+        matches.sort(key=lambda item: item[0])
+        return matches[0][1]
 
     @staticmethod
     def check_esp32(url: str) -> bool:
         """Check whether the ESP32-CAM is reachable."""
-        if not REQUESTS_AVAILABLE or not url:
+        if not REQUESTS_AVAILABLE or not url or url.lower() == "auto":
             return False
         capture_url = f"{url.rstrip('/')}/capture"
         try:
-            resp = _requests.get(capture_url, timeout=(2.5, 4.0))
+            resp = _requests.get(capture_url, timeout=(2.0, 3.0))
             if resp.status_code == 200 and len(resp.content) > 100:
                 return True
         except Exception:

@@ -63,7 +63,7 @@ MICROPHONE_INDEX = int(os.getenv("MICROPHONE_INDEX")) if os.getenv("MICROPHONE_I
 # The ESP32-CAM must be running the CameraWebServer sketch.
 # Find its IP from the Serial Monitor after flashing.
 # Example: "http://192.168.1.100"
-ESP32_CAM_URL = os.getenv("ESP32_CAM_URL", "http://10.42.197.202")
+ESP32_CAM_URL = os.getenv("ESP32_CAM_URL", "auto")
 ESP32_POLL_INTERVAL = float(os.getenv("ESP32_POLL_INTERVAL", "0.4"))
 
 # ──────────────────────────────────────────────

@@ -82,8 +82,21 @@ def check_assistant_offline_fallback() -> None:
     print("[PASS] Assistant offline YOLO/OCR string-return fallback verified")
 
 
+def check_esp32_autodiscovery() -> None:
+    sys.path.insert(0, str(AI_DIR))
+    from unittest.mock import patch
+    from vision import VisionModule
+
+    with patch.object(VisionModule, "check_esp32", side_effect=lambda u: u == "http://argus-cam.local"):
+        found = VisionModule.discover_esp32("auto")
+        assert found == "http://argus-cam.local", f"Expected mDNS match, got {found}"
+
+    print("[PASS] ESP32-CAM mDNS / auto-discovery verified")
+
+
 if __name__ == "__main__":
     check_syntax()
     check_backend_app()
     check_assistant_offline_fallback()
+    check_esp32_autodiscovery()
     print("VERDICT: PASS")
