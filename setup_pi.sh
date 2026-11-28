@@ -10,16 +10,15 @@ if command -v apt-get >/dev/null 2>&1; then
   echo "[1/4] Installing minimal system packages..."
   sudo apt-get update
   sudo apt-get install -y --no-install-recommends \
-    python3-venv python3-pip portaudio19-dev \
+    python3-venv python3-pip python3-dev gcc \
+    portaudio19-dev python3-pyaudio \
     tesseract-ocr espeak-ng mpv alsa-utils libopenblas0
 else
-  echo "[1/4] Skipping apt-get (not Debian/Raspberry Pi OS). Ensure portaudio, tesseract-ocr, espeak-ng, and mpv are installed."
+  echo "[1/4] Skipping apt-get (not Debian/Raspberry Pi OS). Ensure python3-dev, gcc, portaudio, tesseract-ocr, espeak-ng, and mpv are installed."
 fi
 
 echo "[2/4] Creating Python virtual environment (.venv)..."
-if [ ! -d ".venv" ]; then
-  python3 -m venv .venv
-fi
+python3 -m venv --system-site-packages .venv
 # shellcheck disable=SC1091
 source .venv/bin/activate
 

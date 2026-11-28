@@ -25,4 +25,4 @@ pytesseract>=0.3.10
 # Utilities & Hardware
 python-dotenv>=1.0.0
 requests>=2.31.0
-RPi.GPIO>=0.7.0; sys_platform == 'linux'
+rpi-lgpio>=0.4; sys_platform == 'linux'
