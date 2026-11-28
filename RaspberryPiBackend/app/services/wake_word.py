@@ -8,9 +8,13 @@ from typing import Tuple
 
 from app.core.config import settings
 
-# Matches "hey argus" plus common Whisper/STT phonetic variants
+# Matches "hey argus" plus common Whisper/Vosk phonetic variants
+_WAKE_WORDS = (
+    r"(?:argus|agus|argo|arghus|august|arkus|argos|arcus|argas|"
+    r"are\s+gus|our\s+gus|our\s+guess|are\s+gas|or\s+gus)"
+)
 _WAKE_PATTERN = re.compile(
-    r"^\s*(?:hey|hi|ok|okay|a)\s*[,.!?;:\-]?\s*(?:argus|agus|argo|arghus|august|arkus)\b[,.!?;:\-\s]*(.*)$",
+    rf"^\s*(?:hey|hi|ok|okay|yo|hello|a)\s*[,.!?;:\-]?\s*{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
     re.IGNORECASE,
 )
 
@@ -29,7 +33,7 @@ def extract_wake_command(transcript: str) -> Tuple[bool, str]:
 
     # Also allow wake phrase appearing slightly after leading filler noise
     inline = re.search(
-        r"\b(?:hey|hi|ok|okay)\s+(?:argus|agus|argo|arghus|august)\b[,.!?;:\-\s]*(.*)$",
+        rf"\b(?:hey|hi|ok|okay)\s+{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
         clean,
         re.IGNORECASE,
     )
@@ -91,32 +95,47 @@ class WakeWordService:
     def stop(self) -> None:
         self._stop_event.set()
 
-    def _transcribe_wake_chunk(self, speech_mgr, audio) -> str:
-        """Transcribe short wake phrase via Groq Whisper with wake-word prompt bias."""
-        if getattr(speech_mgr, "groq_client", None):
-            try:
-                import io
-                from config import WHISPER_MODEL
+    def _transcribe_wake_chunk(self, speech_mgr, audio) -> Tuple[bool, str]:
+        """
+        Detect 'Hey ARGUS' using zero-token local offline STT (Vosk) first,
+        avoiding Groq Whisper API quota burn on background noise/speech.
+        Returns (wake_matched, command_text).
+        """
+        engine_mode = settings.wake_word_engine.lower().strip()
 
-                buf = io.BytesIO(audio.get_wav_data())
-                buf.name = "wake.wav"
-                res = speech_mgr.groq_client.audio.transcriptions.create(
-                    file=buf,
-                    model=WHISPER_MODEL,
-                    language="en",
-                    prompt="Hey ARGUS, describe the scene, what is ahead, read text, open youtube, what time is it.",
-                    temperature=0.0,
-                )
-                text = (res.text or "").strip()
-                if text:
-                    return text
-            except Exception as exc:
-                print(f"[WAKE WORD] Groq STT fallback notice: {exc}")
+        # 1. Zero-token local offline Vosk wake-word detection (default)
+        if engine_mode != "cloud" and hasattr(speech_mgr, "transcribe_vosk"):
+            local_text = speech_mgr.transcribe_vosk(audio)
+            if local_text:
+                matched, cmd = extract_wake_command(local_text)
+                if not matched:
+                    return False, ""
 
+                # Refine full single-breath command via Groq Whisper ONLY if extra words were spoken
+                # and local-only mode wasn't explicitly forced.
+                if cmd and len(cmd.split()) >= 2 and engine_mode != "local":
+                    groq_text = speech_mgr._transcribe_groq(audio)
+                    if groq_text:
+                        g_matched, g_cmd = extract_wake_command(groq_text)
+                        if g_matched and g_cmd:
+                            return True, g_cmd
+                return True, cmd
+            # Vosk ran locally and heard no speech -> reject with 0 cloud tokens
+            if speech_mgr._vosk_model is not None:
+                return False, ""
+
+        # 2. If explicitly forced to cloud mode, use Groq Whisper directly
+        if engine_mode == "cloud" and getattr(speech_mgr, "groq_client", None):
+            groq_text = speech_mgr._transcribe_groq(audio)
+            if groq_text:
+                return extract_wake_command(groq_text)
+
+        # 3. Free fallback when Vosk isn't available yet: Google Web Speech (0 Groq tokens)
         try:
-            return speech_mgr.recognizer.recognize_google(audio).strip()
+            g_text = speech_mgr.recognizer.recognize_google(audio).strip()
+            return extract_wake_command(g_text)
         except Exception:
-            return ""
+            return False, ""
 
     def _listen_loop(self) -> None:
         import speech_recognition as sr
@@ -127,6 +146,11 @@ class WakeWordService:
         if speech_mgr is None:
             print("[WAKE WORD] SpeechManager unavailable — wake word disabled.")
             return
+
+        # Pre-warm local 0-token Vosk model in background so wake listening never burns API tokens
+        if settings.wake_word_engine.lower().strip() != "cloud" and hasattr(speech_mgr, "_get_vosk_model"):
+            if speech_mgr._get_vosk_model() is not None:
+                print("[WAKE WORD] Local offline Vosk detector active (0 API tokens used while listening)")
 
         no_mic_logged = False
         calibrated = False
@@ -156,15 +180,11 @@ class WakeWordService:
                     except sr.WaitTimeoutError:
                         continue
 
-                transcript = self._transcribe_wake_chunk(speech_mgr, audio)
-                if not transcript:
-                    continue
-
-                matched, command = extract_wake_command(transcript)
+                matched, command = self._transcribe_wake_chunk(speech_mgr, audio)
                 if not matched:
                     continue
 
-                print(f"[WAKE WORD] Heard '{transcript}'")
+                print(f"[WAKE WORD] Wake phrase matched (command={command!r})")
                 with ai_assistant._trigger_lock:
                     if not command:
                         ai_assistant._speak_response("Yes?")

@@ -51,6 +51,8 @@ argus_notes.json
 **/argus_notes.json
 outputs/
 **/outputs/
+models/
+**/models/
 
 # Media & Temporary Recordings
 *.mp3

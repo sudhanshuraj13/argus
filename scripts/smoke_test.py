@@ -115,7 +115,7 @@ def check_esp32_autodiscovery() -> None:
 def check_wake_word_and_vision_config() -> None:
     sys.path.insert(0, str(BACKEND_DIR))
     sys.path.insert(0, str(AI_DIR))
-    from app.services.wake_word import extract_wake_command
+    from app.services.wake_word import WakeWordService, extract_wake_command
     import config as ai_cfg
 
     matched, cmd = extract_wake_command("Hey ARGUS, describe the scene!")
@@ -130,8 +130,41 @@ def check_wake_word_and_vision_config() -> None:
     matched4, _ = extract_wake_command("hello everyone how are you")
     assert not matched4
 
+    matched5, cmd5 = extract_wake_command("hey are gus read this")
+    assert matched5 and cmd5 == "read this", (matched5, cmd5)
+
+    # Verify zero Groq Whisper API calls happen when local Vosk rejects background speech
+    fake_speech = MagicMock()
+    fake_speech._vosk_model = object()
+    fake_speech.transcribe_vosk.return_value = "let us talk about the weather"
+    svc = WakeWordService()
+    w_matched, w_cmd = svc._transcribe_wake_chunk(fake_speech, MagicMock())
+    assert not w_matched and w_cmd == ""
+    assert fake_speech._transcribe_groq.call_count == 0
+
+    # Verify bare "hey argus" via Vosk triggers with 0 Groq Whisper calls
+    fake_speech.transcribe_vosk.return_value = "hey argus"
+    w_matched2, w_cmd2 = svc._transcribe_wake_chunk(fake_speech, MagicMock())
+    assert w_matched2 and w_cmd2 == ""
+    assert fake_speech._transcribe_groq.call_count == 0
+
+    # Verify 0-token fast-path intent classification skips router LLM
+    from assistant import AssistantEngine
+    from memory import MemoryManager
+
+    engine = AssistantEngine(memory=MemoryManager(notes_file=str(AI_DIR / "argus_notes.json")), vision=None)
+    engine.router_client = MagicMock(side_effect=AssertionError("Router LLM must not be called for fast-paths"))
+    assert engine.classify_intent("take a note to buy milk") == "note"
+    assert engine.classify_intent("which note is this in rupees") == "currency"
+    assert engine.classify_intent("read this label aloud") == "ocr"
+    assert engine.classify_intent("what objects are in front") == "object"
+    assert engine.classify_intent("describe the scene") == "scene"
+
     assert ai_cfg.GROQ_VISION_MODEL == "qwen/qwen3.8-27b"
-    print("[PASS] 'Hey ARGUS' wake-word parser and live vision config verified")
+    assert ai_cfg.GROQ_TEXT_MODEL == "qwen/qwen3.8-27b"
+    assert ai_cfg.GROQ_ROUTER_MODEL == "openai/gpt-oss-20b"
+    assert ai_cfg.GROQ_FALLBACK_TEXT_MODEL == "openai/gpt-oss-120b"
+    print("[PASS] Zero-token Vosk wake-word, fast-path router, and open-source model config verified")
 
 
 if __name__ == "__main__":

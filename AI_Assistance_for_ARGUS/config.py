@@ -31,12 +31,18 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3-turbo")
 
+# Zero-token local offline wake-word / STT fallback (Vosk)
+WAKE_WORD_ENGINE = os.getenv("WAKE_WORD_ENGINE", "vosk")
+VOSK_MODEL_NAME = os.getenv("VOSK_MODEL_NAME", "vosk-model-small-en-in-0.4")
+VOSK_MODEL_DIR = _resolve_local_path(os.getenv("VOSK_MODEL_DIR", f"models/{VOSK_MODEL_NAME}"))
+
 # ──────────────────────────────────────────────
-# Model Configuration
+# Model Configuration (Latest open-source free-tier models)
 # ──────────────────────────────────────────────
 KIMI_TEXT_MODEL = os.getenv("KIMI_TEXT_MODEL", "qwen/qwen3.8-27b")
 KIMI_VISION_MODEL = os.getenv("KIMI_VISION_MODEL", "qwen/qwen3.8-27b")
 GROQ_TEXT_MODEL = os.getenv("GROQ_TEXT_MODEL", "qwen/qwen3.8-27b")
+GROQ_FALLBACK_TEXT_MODEL = os.getenv("GROQ_FALLBACK_TEXT_MODEL", "openai/gpt-oss-120b")
 GROQ_ROUTER_MODEL = os.getenv("GROQ_ROUTER_MODEL", "openai/gpt-oss-20b")
 GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 

@@ -8,11 +8,16 @@ TTS: Microsoft Edge TTS for natural-sounding voice output.
 
 import asyncio
 import io
+import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
+import zipfile
+from pathlib import Path
 from typing import Optional, Tuple
 
 import speech_recognition as sr
@@ -22,6 +27,7 @@ from openai import OpenAI
 from config import (
     TTS_VOICE, TTS_RATE, LISTEN_TIMEOUT, PHRASE_TIME_LIMIT,
     ENERGY_THRESHOLD, GROQ_API_KEY, GROQ_BASE_URL, WHISPER_MODEL,
+    VOSK_MODEL_DIR, VOSK_MODEL_NAME,
 )
 
 
@@ -56,6 +62,11 @@ class SpeechManager:
                 self.groq_client = OpenAI(base_url=GROQ_BASE_URL, api_key=GROQ_API_KEY)
             except Exception as e:
                 print(f"[SpeechManager] Groq Whisper init notice: {e}")
+
+        # Shared lazy local Vosk state (0-token offline wake word & STT fallback)
+        self._vosk_lock = threading.Lock()
+        self._vosk_model = None
+        self._vosk_last_fail = 0.0
 
     # ── Speech-to-Text ───────────────────────────────────
 
@@ -104,8 +115,85 @@ class SpeechManager:
         return 1 if sys.platform == "win32" else None
 
 
+    # ── Local Offline Vosk STT (0 Tokens) ───────────────────
+
+    def _get_vosk_model(self):
+        """Lazily download (if needed) and load the lightweight local Vosk model."""
+        if self._vosk_model is not None:
+            return self._vosk_model
+
+        with self._vosk_lock:
+            if self._vosk_model is not None:
+                return self._vosk_model
+            if (time.time() - self._vosk_last_fail) < 300.0:
+                return None
+
+            try:
+                from vosk import Model, SetLogLevel  # type: ignore
+
+                SetLogLevel(-1)
+            except ImportError:
+                self._vosk_last_fail = time.time()
+                return None
+
+            model_dir = Path(VOSK_MODEL_DIR)
+            if not (model_dir / "conf").exists():
+                models_root = model_dir.parent
+                models_root.mkdir(parents=True, exist_ok=True)
+                url = f"https://alphacephei.com/vosk/models/{VOSK_MODEL_NAME}.zip"
+                tmp_zip = models_root / f"{VOSK_MODEL_NAME}.zip.tmp"
+                try:
+                    print(f"[SpeechManager] Downloading local 0-token Vosk model ({VOSK_MODEL_NAME})...")
+                    req = urllib.request.Request(url, headers={"User-Agent": "ARGUS/1.0"})
+                    with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_zip, "wb") as out:
+                        shutil.copyfileobj(resp, out, length=65536)
+                    with zipfile.ZipFile(tmp_zip, "r") as zf:
+                        zf.extractall(models_root)
+                    print(f"[SpeechManager] Vosk offline model ready at {model_dir}")
+                except Exception as exc:
+                    print(f"[SpeechManager] Vosk model download skipped ({exc})")
+                    self._vosk_last_fail = time.time()
+                    return None
+                finally:
+                    try:
+                        if tmp_zip.exists():
+                            tmp_zip.unlink()
+                    except OSError:
+                        pass
+
+            if not (model_dir / "conf").exists():
+                self._vosk_last_fail = time.time()
+                return None
+
+            try:
+                self._vosk_model = Model(str(model_dir))
+                return self._vosk_model
+            except Exception as exc:
+                print(f"[SpeechManager] Vosk model load notice: {exc}")
+                self._vosk_last_fail = time.time()
+                return None
+
+    def transcribe_vosk(self, audio: sr.AudioData) -> Optional[str]:
+        """Transcribe AudioData 100% locally using Vosk (0 API tokens / 0 internet)."""
+        model = self._get_vosk_model()
+        if model is None:
+            return None
+
+        try:
+            from vosk import KaldiRecognizer  # type: ignore
+
+            pcm16 = audio.get_raw_data(convert_rate=16000, convert_width=2)
+            rec = KaldiRecognizer(model, 16000)
+            rec.AcceptWaveform(pcm16)
+            result = json.loads(rec.FinalResult() or "{}")
+            text = str(result.get("text", "")).strip()
+            return text or None
+        except Exception as exc:
+            print(f"[SpeechManager] Vosk transcription notice: {exc}")
+            return None
+
     def _transcribe_groq(self, audio: sr.AudioData) -> Optional[str]:
-        """Transcribe audio using Groq Whisper Large V3 Turbo (sub-200ms latency)."""
+        """Transcribe audio using Groq Whisper Large V3 Turbo (only when command active)."""
         if not self.groq_client:
             return None
         try:
@@ -127,7 +215,7 @@ class SpeechManager:
                 print(f"  ⚡ Groq Whisper transcribed in {elapsed:.2f}s: \"{transcript}\"")
                 return transcript
         except Exception as e:
-            print(f"[SpeechManager] Groq Whisper failed ({e}), falling back to Google STT...")
+            print(f"[SpeechManager] Groq Whisper failed ({e}), falling back...")
         return None
 
 
@@ -153,12 +241,17 @@ class SpeechManager:
                     phrase_time_limit=self.phrase_time_limit,
                 )
 
-            # Step 1: Ultra-fast Groq Whisper Turbo (150ms)
+            # Step 1: Ultra-fast Groq Whisper Turbo
             groq_text = self._transcribe_groq(audio)
             if groq_text:
                 return groq_text, None
 
-            # Step 2: Fallback to Google Web Speech API
+            # Step 2: Free offline local Vosk fallback (0 API tokens, works offline)
+            vosk_text = self.transcribe_vosk(audio)
+            if vosk_text:
+                return vosk_text, None
+
+            # Step 3: Fallback to Google Web Speech API
             transcript = self.recognizer.recognize_google(audio)
             return transcript.strip(), None
 

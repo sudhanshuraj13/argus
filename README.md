@@ -1,6 +1,6 @@
 # ARGUS — Smart Glasses for the Visually Impaired
 
-Lightweight, Raspberry Pi 4 & Linux-ready AI smart glasses platform combining **ESP32-CAM**, **ESP32 LiDAR**, **YOLOv11n / Indian Currency YOLO**, **Tesseract + Llama 3.2 Vision**, **Groq Whisper STT**, **Edge-TTS / eSpeak-NG**, and the **Voice Agent** Chrome extension.
+Lightweight, Raspberry Pi 4 & Linux-ready AI smart glasses platform combining **ESP32-CAM**, **ESP32 LiDAR**, **YOLOv11n / Indian Currency YOLO**, **Tesseract + Qwen3.8 27B Vision**, **0-Token Local Vosk Wake Word (`Hey ARGUS`) + Groq Whisper STT**, **Edge-TTS / eSpeak-NG**, and the **Voice Agent** Chrome extension.
 
 ## Repository Layout
 

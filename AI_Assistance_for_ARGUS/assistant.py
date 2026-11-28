@@ -26,6 +26,7 @@ from config import (
     ASSISTANT_SYSTEM_PROMPT,
     GROQ_API_KEY,
     GROQ_BASE_URL,
+    GROQ_FALLBACK_TEXT_MODEL,
     GROQ_ROUTER_MODEL,
     GROQ_TEXT_MODEL,
     KIMI_API_KEY,
@@ -126,6 +127,20 @@ class AssistantEngine:
                 print(f"[AssistantEngine] Dedicated router client init notice: {e}")
                 self.router_client = self.client
 
+        # Separate per-model Groq rate-limit fallback for conversational text
+        self.fallback_client = None
+        if GROQ_API_KEY and GROQ_FALLBACK_TEXT_MODEL and GROQ_FALLBACK_TEXT_MODEL != model:
+            try:
+                self.fallback_client = ChatOpenAI(
+                    api_key=GROQ_API_KEY,
+                    base_url=GROQ_BASE_URL,
+                    model=GROQ_FALLBACK_TEXT_MODEL,
+                    temperature=0.3,
+                    reasoning_effort="low",
+                )
+            except Exception:
+                self.fallback_client = None
+
         # Initialize LangGraph StateGraph
         try:
             from agent_graph import build_argus_graph
@@ -184,9 +199,82 @@ class AssistantEngine:
                 "what is ahead",
                 "what's ahead",
                 "what do you see",
+                "any obstacles",
+                "is my path clear",
             )
         ):
             return "scene"
+
+        # Fast-path 4: Notes & reminders (check before currency so "my notes" is never misrouted)
+        if any(
+            k in q_lower
+            for k in (
+                "take a note",
+                "save a note",
+                "make a note",
+                "note down",
+                "read my notes",
+                "check my notes",
+                "my notes",
+                "my reminders",
+                "remind me",
+            )
+        ):
+            return "note"
+
+        # Fast-path 5: Indian currency recognition
+        if any(
+            k in q_lower
+            for k in (
+                "currency",
+                "rupee",
+                "rupees",
+                "banknote",
+                "what note is this",
+                "which note is this",
+                "note in my hand",
+                "value of this note",
+                "identify the note",
+                "how much cash",
+                "how much money",
+            )
+        ):
+            return "currency"
+
+        # Fast-path 6: OCR / reading printed text
+        if any(
+            k in q_lower
+            for k in (
+                "read text",
+                "read the text",
+                "read this text",
+                "read this",
+                "read sign",
+                "read the sign",
+                "read signboard",
+                "read label",
+                "read the label",
+                "what does it say",
+                "what is written",
+                "ocr",
+            )
+        ):
+            return "ocr"
+
+        # Fast-path 7: Object location queries
+        if any(
+            k in q_lower
+            for k in (
+                "detect objects",
+                "identify objects",
+                "what objects",
+                "what is in front",
+                "what's in front",
+                "what am i holding",
+                "what is on the table",
+            )
+        ):
+            return "object"
 
         prompt = ChatPromptTemplate.from_messages([
             ("system",
@@ -298,20 +386,23 @@ class AssistantEngine:
     # ── Text Generation ──────────────────────────────────
 
     def _generate_text(self, prompt: str) -> str:
-        """Generate text using LangChain ChatOpenAI (Kimi K2)."""
-        try:
-            messages = [
-                ("system", ASSISTANT_SYSTEM_PROMPT),
-                ("human", prompt),
-            ]
-            response = self.client.invoke(messages, max_tokens=120, temperature=0.5)
-            raw = str(response.content or "")
-            answer = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
-            if answer:
-                return answer
-        except Exception as e:
-            print(f"[AssistantEngine] API text generation failed: {e}")
-            return f"Error occurred: {str(e)}"
+        """Generate spoken conversational text using Groq open-weights models with per-model fallback."""
+        messages = [
+            ("system", ASSISTANT_SYSTEM_PROMPT),
+            ("human", prompt),
+        ]
+        clients = [c for c in (self.client, self.fallback_client) if c is not None]
+        for client in clients:
+            try:
+                response = client.invoke(messages, max_tokens=120, temperature=0.5)
+                raw = str(response.content or "")
+                answer = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+                if answer:
+                    return answer
+            except Exception as e:
+                print(f"[AssistantEngine] API text generation failed ({getattr(client, 'model_name', 'llm')}): {e}")
+
+        return "I am having trouble reaching the cloud AI right now. Vision, currency, OCR, notes, time, and date still work offline."
 
     # ── Intent Handlers ──────────────────────────────────
 
