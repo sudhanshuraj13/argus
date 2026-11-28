@@ -80,12 +80,15 @@ class SpeechManager:
         except Exception:
             pass
 
-        # 3. Search microphone device names for physical Microphone Array
+        # 3. Search microphone device names for USB / physical mics (Linux/Pi + Windows)
         try:
             mic_names = sr.Microphone.list_microphone_names()
             for idx, name in enumerate(mic_names):
                 name_lower = name.lower()
-                if "microphone array" in name_lower or "intel" in name_lower:
+                if any(
+                    kw in name_lower
+                    for kw in ("usb", "pnp", "headset", "microphone array", "intel", "pulse", "pipewire")
+                ):
                     return idx
         except Exception:
             pass
