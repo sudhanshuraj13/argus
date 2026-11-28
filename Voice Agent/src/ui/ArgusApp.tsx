@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react"
+import { useCallback, useEffect, useMemo, useRef } from "react"
 import { DomBrowserRuntime } from "~/automation/browser/DomRuntime"
 import { ArgusController } from "~/orchestration/ArgusController"
 import { ProviderSettingsStore } from "~/settings/ProviderSettings"
@@ -22,7 +22,7 @@ export function ArgusApp() {
   const voiceOutput = useMemo(() => new VoiceOutput(), [])
   const voiceInputRef = useRef<VoiceInput | null>(null)
 
-  const submitCommand = async (command: string) => {
+  const submitCommand = useCallback(async (command: string) => {
     try {
       const settings = await settingsStore.load()
       store.setSettings(settings)
@@ -52,7 +52,33 @@ export function ArgusApp() {
     } catch (error) {
       store.notify({ type: "error", message: error instanceof Error ? error.message : "ARGUS could not prepare the command." })
     }
-  }
+  }, [controller, runtime, settingsStore, store, voiceOutput])
+
+  // Listen for voice commands dispatched from background service worker (BackendBridge / glasses / PC mic)
+  useEffect(() => {
+    const messageListener = (
+      message: any,
+      _sender: chrome.runtime.MessageSender,
+      sendResponse: (response: any) => void
+    ) => {
+      if (message?.type === "ARGUS_RUN_COMMAND" && message?.command) {
+        console.log("[ARGUS ContentScript] Received voice command from backend bridge:", message.command)
+        void submitCommand(message.command)
+          .then(() => {
+            sendResponse({ ok: true, result: `Executed: ${message.command}` })
+          })
+          .catch((err) => {
+            sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+          })
+        return true // Keep message port open for async response
+      }
+    }
+
+    chrome.runtime.onMessage.addListener(messageListener)
+    return () => {
+      chrome.runtime.onMessage.removeListener(messageListener)
+    }
+  }, [submitCommand])
 
   const toggleListening = () => {
     if (store.isListening) {
@@ -75,10 +101,10 @@ export function ArgusApp() {
             const isApprove = /^(approve|okay|ok|proceed|yes|go ahead|do it|confirm|sure)$/i.test(command)
             const isReject = /^(reject|cancel|no|stop|abort|don't)$/i.test(command)
 
-            if (isApprove) {
+            if (activeApproval && isApprove) {
               state.resolveApproval(activeApproval.id)
               state.notify({ type: "success", message: "Action approved via voice." })
-            } else if (isReject) {
+            } else if (activeApproval && isReject) {
               state.resolveApproval(activeApproval.id)
               state.setStatus("blocked")
               state.notify({ type: "warning", message: "Action rejected via voice." })

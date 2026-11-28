@@ -1,0 +1,6 @@
+{
+  "extraPaths": [
+    "./AI_Assistance_for_ARGUS",
+    "./RaspberryPiBackend"
+  ]
+}

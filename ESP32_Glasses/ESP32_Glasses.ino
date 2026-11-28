@@ -114,8 +114,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <h1>ESP32-CAM Demo</h1>
 
   <div class="box">
-    <h3>Live Stream (/stream)</h3>
-    <img src="/stream" id="streamImg">
+    <h3>Live Stream (Port 81)</h3>
+    <img src="" id="streamImg">
   </div>
 
   <div class="box">
@@ -124,9 +124,14 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     <img id="snapshot" src="" style="display:none;">
   </div>
 
-  <p>Direct links: <a href="/stream">/stream</a> | <a href="/capture">/capture</a></p>
+  <p>Direct links: <a id="streamLink" href="#">/stream (port 81)</a> | <a href="/capture">/capture</a></p>
 
   <script>
+    window.onload = function() {
+      var streamUrl = 'http://' + window.location.hostname + ':81/stream';
+      document.getElementById('streamImg').src = streamUrl;
+      document.getElementById('streamLink').href = streamUrl;
+    };
     function takeSnapshot() {
       const img = document.getElementById('snapshot');
       img.src = '/capture?_=' + new Date().getTime(); // cache-bust
@@ -332,6 +337,7 @@ bool initWiFi() {
 // 9. SERVER START ------------------------------------------------------
 // =====================================================================
 httpd_handle_t camera_httpd = NULL;
+httpd_handle_t stream_httpd = NULL;
 
 void startCameraServer() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -339,24 +345,36 @@ void startCameraServer() {
   config.max_uri_handlers = 8;
   config.lru_purge_enable = true;
 
-
   httpd_uri_t index_uri = {
     .uri = "/", .method = HTTP_GET, .handler = index_handler, .user_ctx = NULL
-  };
-  httpd_uri_t stream_uri = {
-    .uri = "/stream", .method = HTTP_GET, .handler = stream_handler, .user_ctx = NULL
   };
   httpd_uri_t capture_uri = {
     .uri = "/capture", .method = HTTP_GET, .handler = capture_handler, .user_ctx = NULL
   };
 
+  httpd_config_t config_stream = HTTPD_DEFAULT_CONFIG();
+  config_stream.server_port = 81;
+  config_stream.ctrl_port = 32769;
+  config_stream.max_uri_handlers = 2;
+  config_stream.lru_purge_enable = true;
+
+  httpd_uri_t stream_uri = {
+    .uri = "/stream", .method = HTTP_GET, .handler = stream_handler, .user_ctx = NULL
+  };
+
   if (httpd_start(&camera_httpd, &config) == ESP_OK) {
     httpd_register_uri_handler(camera_httpd, &index_uri);
-    httpd_register_uri_handler(camera_httpd, &stream_uri);
     httpd_register_uri_handler(camera_httpd, &capture_uri);
-    Serial.println("[server] started successfully");
+    Serial.println("[server] Port 80 (capture/index) started successfully");
   } else {
-    Serial.println("[server] failed to start");
+    Serial.println("[server] Port 80 failed to start");
+  }
+
+  if (httpd_start(&stream_httpd, &config_stream) == ESP_OK) {
+    httpd_register_uri_handler(stream_httpd, &stream_uri);
+    Serial.println("[server] Port 81 (stream) started successfully");
+  } else {
+    Serial.println("[server] Port 81 failed to start");
   }
 }
 
@@ -389,7 +407,7 @@ void setup() {
   Serial.print("Ready! Open: http://");
   Serial.println(WiFi.localIP());
   Serial.println("  /         -> demo page");
-  Serial.println("  /stream   -> live MJPEG stream");
+  Serial.println("  :81/stream-> live MJPEG stream");
   Serial.println("  /capture  -> single JPEG snapshot");
 }
 

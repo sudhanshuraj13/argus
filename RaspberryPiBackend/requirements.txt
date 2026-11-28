@@ -1,11 +1,7 @@
-fastapi==0.115.4
-uvicorn==0.32.0
-numpy==1.26.4
-opencv-python==4.8.1.78
-pillow==11.3.0
-PyYAML==6.0.2
-ultralytics==8.3.158
-torch==2.7.1
-torchvision==0.22.1
-pyttsx3==2.98
-python-dotenv==1.1.0
+# ARGUS Raspberry Pi Backend Dependencies (CPU-only PyTorch via AI_Assistance_for_ARGUS/requirements.txt)
+-r ../AI_Assistance_for_ARGUS/requirements.txt
+
+fastapi>=0.115.0
+uvicorn>=0.32.0
+python-multipart>=0.0.9
+pyttsx3>=2.90; sys_platform != 'linux'

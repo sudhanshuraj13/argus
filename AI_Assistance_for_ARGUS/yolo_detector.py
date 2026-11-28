@@ -195,43 +195,18 @@ class YOLODetector:
 
     # ── Local OCR / Text Reader (Offline) ─────────────────
 
-    def _get_easyocr_reader(self):
-        """Lazy load and cache the EasyOCR Reader instance."""
-        if self._ocr_reader is None:
-            try:
-                import easyocr
-                self._ocr_reader = easyocr.Reader(['en'], gpu=False, verbose=False)
-            except Exception as e:
-                print(f"[YOLODetector] EasyOCR init error: {e}")
-        return self._ocr_reader
-
     def read_text(self, pil_image: Image.Image) -> str:
         """
         Fast local text extraction for physical button triggers (100% Offline).
-        Uses cached EasyOCR or Tesseract without calling cloud LLM APIs.
+        Uses lightweight Tesseract OCR without heavy EasyOCR/PyTorch OCR weights.
         """
-        # 1. Try pytesseract first if installed
         try:
             import pytesseract
             text = pytesseract.image_to_string(pil_image).strip()
             clean_text = " ".join(text.split())
             if len(clean_text) >= 2:
                 return f"Text reads: {clean_text}"
-        except Exception:
-            pass
-
-        # 2. Try cached EasyOCR
-        try:
-            reader = self._get_easyocr_reader()
-            if reader is not None:
-                import numpy as np
-                img_np = np.array(pil_image)
-                results = reader.readtext(img_np, detail=0, paragraph=True)
-                if results:
-                    clean_text = " ".join(" ".join(results).split())
-                    if len(clean_text) >= 2:
-                        return f"Text reads: {clean_text}"
         except Exception as e:
-            print(f"[YOLODetector] EasyOCR read error: {e}")
+            print(f"[YOLODetector] Tesseract OCR error: {e}")
 
         return "No clear text found in view."

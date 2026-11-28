@@ -3,94 +3,123 @@ ARGUS Supervisor Agent Engine
 Acts as the central Supervisor Agent routing user queries to specialized subagents:
   1. Vision Subagent       → ESP32-CAM + Llama 3.2 Vision (for scene/visual queries)
   2. Conversational Subagent → Llama 3.2 Text Instruct + Memory (for day-to-day chat, notes, time, date)
+  3. Browser Subagent      → Voice-controlled Web Automation Bridge
+
+Intent classification uses LangChain structured outputs with strict Pydantic schemas,
+dedicated fast-path router model configuration, and end-to-end telemetry profiling.
 """
 
-import re
-from datetime import datetime
-from typing import Tuple, Optional
+from __future__ import annotations
 
-from openai import OpenAI
+import os
+import re
+import time
+from datetime import datetime
+from typing import Any, Dict, Literal, Optional, Tuple
+
+import requests
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
 
 from config import (
-    KIMI_API_KEY, KIMI_TEXT_MODEL, KIMI_BASE_URL,
     ASSISTANT_SYSTEM_PROMPT,
+    GROQ_API_KEY,
+    GROQ_BASE_URL,
+    GROQ_TEXT_MODEL,
+    KIMI_API_KEY,
+    KIMI_BASE_URL,
+    KIMI_TEXT_MODEL,
 )
 from memory import MemoryManager
 from vision import VisionModule
 
 
+class RouteIntent(BaseModel):
+    """Structured output schema for ARGUS intent classification."""
+    intent: Literal["ocr", "currency", "note", "object", "scene", "time", "date", "browser", "general"] = Field(
+        description="The primary intent classification for the visually impaired user query."
+    )
+
+
 class AssistantEngine:
     """
     Central intelligence module for ARGUS.
-    Routes user queries to the appropriate handler based on intent.
-
-    Text queries → Kimi K2 (chat)
-    Vision queries → Kimi K2 (vision)
+    Routes user queries to specialized subagents based on intent.
+    Supports dedicated fast-path router models and precision telemetry.
     """
-
-    # Intent keywords for classification
-    OCR_KEYWORDS = [
-        "what is written", "what is writing", "what's written", "written on", "writing on",
-        "read text", "read this", "read signboard", "signboard", "read sign", "read label",
-        "what does it say", "read document", "read paper", "read words", "read text on",
-        "read what", "what text",
-    ]
-    CURRENCY_KEYWORDS = [
-        "currency", "rupee", "rupees", "cash", "banknote", "bank note",
-        "currency note", "rupee note", "coin", "how much money", "which note",
-        "what note", "what coin", "bill", "value of note", "value of this note",
-        "note am i holding", "note in my hand", "holding note", "holding a note",
-        "how many notes", "many notes", "dominion note", "denomination", "denominations",
-        "notes am i", "how many rupee", "what currency", "currency i am holding",
-    ]
-    NOTE_KEYWORDS = [
-        "take a note", "note down", "save a note", "make a note",
-        "remember that", "remember to", "remind me", "write down",
-        "jot down", "record that", "save that", "meeting at", "appointment",
-        "my saved notes", "read my notes", "what are my notes", "list my notes",
-        "show my notes", "my reminders", "what notes do i have",
-    ]
-    OBJECT_KEYWORDS = [
-        "find object", "find my", "where is", "locate", "object detection",
-        "detect objects", "what objects", "what object", "where is the",
-        "what am i holding", "what is in my hand", "what's in my hand",
-        "holding in my hand", "what do i have", "identify this", "identify object",
-        "what is this object", "what's this object", "tell me what object",
-    ]
-    SCENE_KEYWORDS = [
-        "describe", "surroundings", "around me", "in front of me",
-        "what do you see", "what can you see", "see anything",
-        "look around", "scene", "environment", "what is ahead",
-        "dangerous", "hazard", "obstacle", "navigate", "where am i",
-    ]
-    TIME_KEYWORDS = ["what time", "current time", "tell me the time", "what's the time"]
-    DATE_KEYWORDS = ["what date", "today's date", "what day", "tell me the date", "what's the date", "today is", "date today", "date"]
-
 
     def __init__(
         self,
         memory: MemoryManager,
         vision: VisionModule,
-        api_key: str = KIMI_API_KEY,
-        model: str = KIMI_TEXT_MODEL,
-        base_url: str = KIMI_BASE_URL,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        base_url: Optional[str] = None,
+        companion_url: str = "http://127.0.0.1:8000/voice/command",
+        router_model: Optional[str] = None,
+        router_base_url: Optional[str] = None,
     ):
         self.memory = memory
         self.vision = vision
-        self.model = model
+        self.companion_url = os.getenv("COMPANION_SERVER_URL", companion_url)
+        self._local_detector = None
 
-        # Initialize Kimi K2 client
+        # Prioritize Groq with Llama 3.3 70B if GROQ_API_KEY is available
+        if GROQ_API_KEY and not api_key:
+            api_key = GROQ_API_KEY
+            base_url = GROQ_BASE_URL
+            model = GROQ_TEXT_MODEL  # "llama-3.3-70b-versatile"
+        elif not api_key:
+            api_key = KIMI_API_KEY
+            base_url = KIMI_BASE_URL
+            model = KIMI_TEXT_MODEL
+
+        self.model = model
         self.client = None
         if api_key:
             try:
-                self.client = OpenAI(api_key=api_key, base_url=base_url)
+                self.client = ChatOpenAI(
+                    api_key=api_key,
+                    base_url=base_url,
+                    model=model,
+                    temperature=0,
+                )
+                print(f"[AssistantEngine] LLM client initialized: {model} on {base_url}")
             except Exception as e:
-                print(f"[AssistantEngine] Kimi K2 init failed: {e}")
+                print(f"[AssistantEngine] ChatOpenAI init failed: {e}")
+
+        # Fallback to Groq if main client unavailable
+        if not self.client and GROQ_API_KEY:
+            try:
+                self.client = ChatOpenAI(
+                    api_key=GROQ_API_KEY,
+                    base_url=GROQ_BASE_URL,
+                    model=GROQ_TEXT_MODEL,
+                    temperature=0,
+                )
+                print(f"[AssistantEngine] Using Groq LLM as text engine: {GROQ_TEXT_MODEL}")
+            except Exception as e:
+                print(f"[AssistantEngine] Groq ChatOpenAI fallback failed: {e}")
 
         if not self.client:
-            raise ValueError(
-                "KIMI_API_KEY must be set for the assistant to work."
-            )
+            print("[AssistantEngine] Warning: No valid LLM client configured (GROQ_API_KEY / KIMI_API_KEY missing).")
+
+        # Initialize dedicated fast-path router client if specified
+        self.router_client = self.client
+        if router_model and api_key:
+            try:
+                self.router_client = ChatOpenAI(
+                    api_key=api_key,
+                    base_url=router_base_url or base_url,
+                    model=router_model,
+                    temperature=0,
+                    request_timeout=1.5,
+                )
+                print(f"[AssistantEngine] Fast-path router model active: {router_model}")
+            except Exception as e:
+                print(f"[AssistantEngine] Dedicated router client init notice: {e}")
+                self.router_client = self.client
 
         # Initialize LangGraph StateGraph
         try:
@@ -100,65 +129,96 @@ class AssistantEngine:
             print(f"[AssistantEngine] LangGraph init notice: {e}")
             self.graph = None
 
-    # ── Intent Classification ────────────────────────────
+    @property
+    def local_detector(self):
+        """Lazy loader for offline YOLO / OCR edge detector."""
+        if self._local_detector is None:
+            try:
+                from yolo_detector import YOLODetector
+                self._local_detector = YOLODetector()
+            except Exception as e:
+                print(f"[AssistantEngine] Local YOLODetector fallback unavailable: {e}")
+        return self._local_detector
+
+    # ── Intent Classification (LangChain Structured Output) ─────
 
     def classify_intent(self, query: str) -> str:
         """
-        Classify user query into one of: ocr, currency, note, object, scene, time, date, general.
-        Evaluates OCR and Currency before saved memory notes to respect Indian context ('note' = currency bill / written text).
+        Classify user query into one of: ocr, currency, note, object, scene, time, date, browser, general.
+        Uses fast deterministic regex rules with LangChain structured output fallback.
         """
-        q = query.lower().strip()
+        q_lower = query.lower().strip()
 
-        # 1. OCR (Reading physical text/writing via camera)
-        for keyword in self.OCR_KEYWORDS:
-            if keyword in q:
-                return "ocr"
+        # Fast-path 1: Browser commands
+        browser_triggers = [
+            "open youtube", "open google", "open amazon", "open wikipedia", "open reddit",
+            "open tab", "new tab", "search for", "search google", "search on google",
+            "search youtube", "search on youtube", "play on youtube", "go to youtube",
+            "scroll down", "scroll up", "click on", "fill in", "navigate to "
+        ]
+        if any(trigger in q_lower for trigger in browser_triggers) or q_lower.startswith(("open ", "go to ")):
+            # Distinguish from opening a note/memo or opening camera
+            if not any(k in q_lower for k in ["note", "memo", "camera", "door"]):
+                return "browser"
 
-        # 2. Currency (Indian banknotes ₹10-₹500 & coins)
-        for keyword in self.CURRENCY_KEYWORDS:
-            if keyword in q:
-                return "currency"
+        # Fast-path 2: Time & Date
+        if any(k in q_lower for k in ["what time is it", "current time", "tell me the time", "what's the time"]):
+            return "time"
+        if any(k in q_lower for k in ["what date is it", "today's date", "what is today's date", "which day is today"]):
+            return "date"
 
-        # 3. Note/Task Memory (Saving/fetching text reminders)
-        for keyword in self.NOTE_KEYWORDS:
-            if keyword in q:
-                return "note"
+        prompt = ChatPromptTemplate.from_messages([
+            ("system",
+             "You are the Supervisor Router for ARGUS, an AI smart glasses system for visually impaired users. "
+             "Classify the user's spoken query into exactly ONE intent.\n\n"
+             "Intent definitions:\n"
+             "- ocr: Reading text, documents, signboards, labels, or printed words from the camera.\n"
+             "- currency: Identifying Indian banknotes (₹10, ₹20, ₹50, ₹100, ₹200, ₹500), cash, coins, or denominations.\n"
+             "- note: Saving personal reminders, dictating memos, or reading back saved notes/reminders.\n"
+             "- object: Locating objects, identifying what the user is holding, or detecting items nearby.\n"
+             "- scene: Describing the surroundings, hazards, environment, or what is ahead.\n"
+             "- browser: Web browsing actions, web search, looking up online news or articles, opening websites or videos, controlling browser tabs (e.g. 'open YouTube', 'give me today\'s news', 'search Google for weather', 'go to wikipedia', 'play music on youtube', 'check flight prices', 'open amazon', 'show me latest tech news').\n"
+             "- time: Inquiring about the current time.\n"
+             "- date: Inquiring about the current date or day of the week.\n"
+             "- general: General conversation, greetings, or any query that does not fit the above.\n\n"
+             "DISAMBIGUATION RULE (CRITICAL):\n"
+             "In Indian English, 'note' can mean a physical currency banknote OR a personal text reminder.\n"
+             "- If the user refers to physical cash, rupees, bills, or money (e.g. 'what note is this', "
+             "'value of note', 'note in my hand'), classify as 'currency'.\n"
+             "- If the user refers to personal reminders, memos, or saved text (e.g. 'read my notes', "
+             "'take a note', 'save a reminder'), classify as 'note'.\n\n"
+             "Return ONLY the intent classification."),
+            ("human", "{query}"),
+        ])
 
-        # 4. Object Detection & Spatial Location
-        for keyword in self.OBJECT_KEYWORDS:
-            if keyword in q:
-                return "object"
-
-        # 5. Scene Understanding
-        for keyword in self.SCENE_KEYWORDS:
-            if keyword in q:
-                return "scene"
-
-        # 6. Time & Date
-        for keyword in self.TIME_KEYWORDS:
-            if keyword in q:
-                return "time"
-        for keyword in self.DATE_KEYWORDS:
-            if keyword in q:
-                return "date"
-
-        return "general"
-
-
-
+        try:
+            active_client = self.router_client or self.client
+            if active_client:
+                chain = prompt | active_client.with_structured_output(RouteIntent)
+                result = chain.invoke({"query": query})
+                return result.intent
+            return "general"
+        except Exception as e:
+            print(f"[AssistantEngine] Intent classification fallback to 'general' ({type(e).__name__}): {e}")
+            return "general"
 
     # ── Supervisor Agent Routing (LangGraph) ──────────────
 
-    def process(self, query: str) -> Tuple[str, str, Optional[object]]:
+    def process(self, query: str) -> Tuple[str, str, Optional[object], Dict[str, float]]:
         """
         Supervisor Agent main entry point:
-        Executes query through the LangGraph StateGraph workflow.
+        Executes query through the LangGraph StateGraph workflow with telemetry profiling.
 
         Returns:
-            Tuple of (response_text, intent_type, extra_data).
+            Tuple of (response_text, intent_type, extra_data, metrics_dict).
         """
         if not query or not query.strip():
-            return "I didn't catch that. Could you please repeat?", "empty", None
+            return (
+                "I didn't catch that. Could you please repeat?",
+                "empty",
+                None,
+                {"router_latency_ms": 0.0, "node_latency_ms": 0.0, "total_latency_ms": 0.0},
+            )
 
         # Execute through LangGraph StateGraph if available
         if self.graph:
@@ -169,51 +229,62 @@ class AssistantEngine:
                 "response": "",
                 "history": [],
                 "error": None,
+                "metrics": {},
             }
             try:
                 final_state = self.graph.invoke(initial_state)
                 response = final_state.get("response", "")
                 intent = final_state.get("intent", "general")
                 pil_image = final_state.get("pil_image", None)
-                return response, intent, pil_image
+                metrics = final_state.get("metrics", {})
+                return response, intent, pil_image, metrics
             except Exception as e:
                 print(f"[LangGraph] Execution fallback: {e}")
 
-        # Fallback direct routing
+        # Fallback direct routing with manual timing
+        t0_router = time.perf_counter()
         intent = self.classify_intent(query)
-        if intent == "currency":
-            return self._handle_currency(query)
-        elif intent == "ocr":
-            return self._handle_ocr(query)
-        elif intent == "object":
-            return self._handle_object(query)
-        elif intent == "scene":
-            return self._handle_scene(query)
-        elif intent == "note":
-            return self._handle_note(query)
-        elif intent == "time":
-            return self._handle_time(query)
-        elif intent == "date":
-            return self._handle_date(query)
-        else:
-            return self._handle_general(query)
+        router_ms = (time.perf_counter() - t0_router) * 1000.0
 
+        t0_node = time.perf_counter()
+        if intent == "currency":
+            response, intent, pil_image = self._handle_currency(query)
+        elif intent == "ocr":
+            response, intent, pil_image = self._handle_ocr(query)
+        elif intent == "object":
+            response, intent, pil_image = self._handle_object(query)
+        elif intent == "scene":
+            response, intent, pil_image = self._handle_scene(query)
+        elif intent == "browser":
+            response, intent, pil_image = self._handle_browser(query)
+        elif intent == "note":
+            response, intent, pil_image = self._handle_note(query)
+        elif intent == "time":
+            response, intent, pil_image = self._handle_time(query)
+        elif intent == "date":
+            response, intent, pil_image = self._handle_date(query)
+        else:
+            response, intent, pil_image = self._handle_general(query)
+        node_ms = (time.perf_counter() - t0_node) * 1000.0
+
+        metrics = {
+            "router_latency_ms": router_ms,
+            "node_latency_ms": node_ms,
+            "total_latency_ms": router_ms + node_ms,
+        }
+        return response, intent, pil_image, metrics
 
     # ── Text Generation ──────────────────────────────────
 
     def _generate_text(self, prompt: str) -> str:
-        """Generate text using Kimi K2."""
+        """Generate text using LangChain ChatOpenAI (Kimi K2)."""
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": ASSISTANT_SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=40,
-                temperature=0.5,
-            )
-            answer = response.choices[0].message.content.strip()
+            messages = [
+                ("system", ASSISTANT_SYSTEM_PROMPT),
+                ("human", prompt),
+            ]
+            response = self.client.invoke(messages, max_tokens=40, temperature=0.5)
+            answer = response.content.strip()
             if answer:
                 return answer
         except Exception as e:
@@ -223,23 +294,44 @@ class AssistantEngine:
     # ── Intent Handlers ──────────────────────────────────
 
     def _handle_scene(self, query: str) -> Tuple[str, str, Optional[object]]:
-        """Handle scene description requests via Kimi K2 Vision."""
+        """Handle scene description requests via Vision with defensive fallbacks."""
         if not self.vision:
-            return "Sorry, the camera system is not available right now.", "scene", None
+            response = "Sorry, the camera system is not available right now."
+            self.memory.add_interaction(query, response)
+            return response, "scene", None
+
+        pil_image = None
         try:
             description, pil_image = self.vision.describe_with_question(query)
-            self.memory.add_interaction(query, description)
-            return description, "scene", pil_image
-        except RuntimeError:
-            return "Sorry, I can't access the camera right now. Please check the connection.", "scene", None
+            if description and not description.startswith("Error occurred:"):
+                self.memory.add_interaction(query, description)
+                return description, "scene", pil_image
+            raise RuntimeError(description)
         except Exception as e:
-            print(f"[AssistantEngine] Scene error: {e}")
-            return f"Error occurred: {str(e)}", "scene", None
+            print(f"[AssistantEngine] Cloud Scene API error: {e}")
+            try:
+                if pil_image is None:
+                    pil_image = self.vision._capture_pil()
+                if pil_image and self.local_detector and self.local_detector.object_model:
+                    fallback_desc = self.local_detector.detect_objects(pil_image)
+                    response = f"Offline visual guidance: {fallback_desc}"
+                    self.memory.add_interaction(query, response)
+                    return response, "scene", pil_image
+            except Exception as fe:
+                print(f"[AssistantEngine] Offline scene fallback failed: {fe}")
+
+            response = "I couldn't analyze the scene right now. Please check your camera and internet connection."
+            self.memory.add_interaction(query, response)
+            return response, "scene", pil_image
 
     def _handle_currency(self, query: str) -> Tuple[str, str, Optional[object]]:
-        """Handle Indian currency detection subagent requests."""
+        """Handle Indian currency detection subagent requests with defensive fallbacks."""
         if not self.vision:
-            return "Sorry, the camera system is not available right now.", "currency", None
+            response = "Sorry, the camera system is not available right now."
+            self.memory.add_interaction(query, response)
+            return response, "currency", None
+
+        pil_image = None
         try:
             description, pil_image = self.vision.detect_currency(query)
 
@@ -250,48 +342,144 @@ class AssistantEngine:
                 if ocr_desc and not any(trig in ocr_desc.lower() for trig in refusal_triggers):
                     description = ocr_desc
 
-            self.memory.add_interaction(query, description)
-            return description, "currency", pil_image
-        except RuntimeError:
-            return "Sorry, I can't access the camera right now. Please check the connection.", "currency", None
+            if description and not description.startswith("Error occurred:"):
+                self.memory.add_interaction(query, description)
+                return description, "currency", pil_image
+            raise RuntimeError(description)
         except Exception as e:
-            print(f"[AssistantEngine] Currency detection error: {e}")
-            return f"Error occurred: {str(e)}", "currency", None
+            print(f"[AssistantEngine] Cloud Currency API error: {e}")
+            try:
+                if pil_image is None:
+                    pil_image = self.vision._capture_pil()
+                if pil_image and self.local_detector and self.local_detector.currency_model:
+                    fallback_desc = self.local_detector.detect_currency(pil_image)
+                    response = f"Offline currency scan: {fallback_desc}"
+                    self.memory.add_interaction(query, response)
+                    return response, "currency", pil_image
+            except Exception as fe:
+                print(f"[AssistantEngine] Offline currency fallback failed: {fe}")
+
+            response = "I couldn't detect the currency. Please ensure the note is clearly visible in front of the camera and try again."
+            self.memory.add_interaction(query, response)
+            return response, "currency", pil_image
 
     def _handle_ocr(self, query: str) -> Tuple[str, str, Optional[object]]:
-        """Handle Text/OCR subagent requests."""
+        """Handle Text/OCR subagent requests with defensive fallbacks."""
         if not self.vision:
-            return "Sorry, the camera system is not available right now.", "ocr", None
+            response = "Sorry, the camera system is not available right now."
+            self.memory.add_interaction(query, response)
+            return response, "ocr", None
+
+        pil_image = None
         try:
             description, pil_image = self.vision.read_text_ocr(query)
-            self.memory.add_interaction(query, description)
-            return description, "ocr", pil_image
-        except RuntimeError:
-            return "Sorry, I can't access the camera right now. Please check the connection.", "ocr", None
+            if description and not description.startswith("Error occurred:"):
+                self.memory.add_interaction(query, description)
+                return description, "ocr", pil_image
+            raise RuntimeError(description)
         except Exception as e:
-            print(f"[AssistantEngine] OCR error: {e}")
-            return f"Error occurred: {str(e)}", "ocr", None
+            print(f"[AssistantEngine] Cloud OCR API error: {e}")
+            try:
+                if pil_image is None:
+                    pil_image = self.vision._capture_pil()
+                if pil_image and self.local_detector:
+                    fallback_desc = self.local_detector.read_text(pil_image)
+                    if (
+                        fallback_desc
+                        and "No clear text found" not in fallback_desc
+                        and "No text detected" not in fallback_desc
+                    ):
+                        response = f"Offline text scan: {fallback_desc}"
+                        self.memory.add_interaction(query, response)
+                        return response, "ocr", pil_image
+            except Exception as fe:
+                print(f"[AssistantEngine] Offline OCR fallback failed: {fe}")
+
+            response = "I couldn't read the text from the image. Please hold the document steady and try again."
+            self.memory.add_interaction(query, response)
+            return response, "ocr", pil_image
 
     def _handle_object(self, query: str) -> Tuple[str, str, Optional[object]]:
-        """Handle Object Location Subagent requests."""
+        """Handle Object Location Subagent requests with defensive fallbacks."""
         if not self.vision:
-            return "Sorry, the camera system is not available right now.", "object", None
+            response = "Sorry, the camera system is not available right now."
+            self.memory.add_interaction(query, response)
+            return response, "object", None
+
+        pil_image = None
         try:
             description, pil_image = self.vision.detect_objects(query)
-            self.memory.add_interaction(query, description)
-            return description, "object", pil_image
-        except RuntimeError:
-            return "Sorry, I can't access the camera right now. Please check the connection.", "object", None
+            if description and not description.startswith("Error occurred:"):
+                self.memory.add_interaction(query, description)
+                return description, "object", pil_image
+            raise RuntimeError(description)
         except Exception as e:
-            print(f"[AssistantEngine] Object detection error: {e}")
-            return f"Error occurred: {str(e)}", "object", None
+            print(f"[AssistantEngine] Cloud Object API error: {e}")
+            try:
+                if pil_image is None:
+                    pil_image = self.vision._capture_pil()
+                if pil_image and self.local_detector and self.local_detector.object_model:
+                    fallback_desc = self.local_detector.detect_objects(pil_image)
+                    response = f"Offline spatial detection: {fallback_desc}"
+                    self.memory.add_interaction(query, response)
+                    return response, "object", pil_image
+            except Exception as fe:
+                print(f"[AssistantEngine] Offline object fallback failed: {fe}")
 
+            response = "I couldn't identify the objects around you. Please try again."
+            self.memory.add_interaction(query, response)
+            return response, "object", pil_image
+
+    def _handle_browser(self, query: str) -> Tuple[str, str, None]:
+        """
+        Handle browser automation subagent requests.
+        Dispatches the command payload to the local FastAPI companion server bridge.
+        """
+        payload = {"command": query, "source": "argus_agent"}
+        try:
+            res = requests.post(self.companion_url, json=payload, timeout=2.0)
+            if res.status_code == 200:
+                response = f"Executing web action: {query}"
+            else:
+                response = "Unable to reach the browser companion. Please make sure the ARGUS desktop bridge is running."
+        except requests.RequestException:
+            response = "Unable to reach the browser companion. Please make sure the ARGUS desktop bridge is running."
+        except Exception as e:
+            print(f"[AssistantEngine] Browser dispatch exception: {e}")
+            response = "Unable to reach the browser companion. Please make sure the ARGUS desktop bridge is running."
+
+        self.memory.add_interaction(query, response)
+        return response, "browser", None
 
     def _handle_note(self, query: str) -> Tuple[str, str, None]:
-        """Handle note-taking requests."""
-        note_content = self._extract_note_content(query)
-        self.memory.add_note(note_content)
-        response = f"Got it! I've saved your note: \"{note_content}\""
+        """
+        Handle note-taking and note-reading requests.
+        Differentiates between saving a new reminder vs. retrieving saved notes.
+        """
+        read_note_patterns = [
+            r"\b(?:read|list|show|check|tell|get|what are|what do i have in)\b.*\bnotes?\b",
+            r"\bmy notes\b",
+            r"\bmy reminders\b",
+            r"\bwhat did i (?:write|save|note)\b",
+            r"\bcheck (?:my )?notes\b",
+        ]
+
+        is_read_query = any(re.search(p, query, re.IGNORECASE) for p in read_note_patterns)
+
+        if is_read_query:
+            saved_notes = self.memory.get_notes()
+            if not saved_notes:
+                response = "You don't have any saved notes."
+            elif len(saved_notes) == 1:
+                response = f"You have 1 saved note: {saved_notes[0]['text']}."
+            else:
+                notes_formatted = ", ".join(f"{i+1}. {n['text']}" for i, n in enumerate(saved_notes))
+                response = f"You have {len(saved_notes)} notes: {notes_formatted}"
+        else:
+            note_content = self._extract_note_content(query)
+            self.memory.add_note(note_content)
+            response = f"Got it, I've saved: {note_content}"
+
         self.memory.add_interaction(query, response)
         return response, "note", None
 
@@ -329,7 +517,9 @@ class AssistantEngine:
 
         except Exception as e:
             print(f"[AssistantEngine] General handler error: {e}")
-            return f"Error occurred: {str(e)}", "general", None
+            response = "I'm sorry, I encountered an issue processing your request."
+            self.memory.add_interaction(query, response)
+            return response, "general", None
 
     # ── Utility ──────────────────────────────────────────
 

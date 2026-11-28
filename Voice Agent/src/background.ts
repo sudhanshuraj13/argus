@@ -66,22 +66,65 @@ import { BackendBridge } from "~/services/BackendBridge"
 const bridge = new BackendBridge("http://127.0.0.1:8000", 3000)
 
 bridge.startPolling(async (task) => {
-  console.log(`[ARGUS Background] Executing command from hardware/Postman: "${task.command}"`)
-  
+  console.log(`[ARGUS Background] Received command from voice bridge: "${task.command}"`)
+
+  const rawCmd = (task.command || "").toLowerCase().trim().replace(/[.,!?;:]+$/, "")
+
+  // Fast direct navigation dictionary
+  const directUrls: Record<string, string> = {
+    "open youtube": "https://www.youtube.com",
+    "go to youtube": "https://www.youtube.com",
+    "open google": "https://www.google.com",
+    "go to google": "https://www.google.com",
+    "open amazon": "https://www.amazon.com",
+    "go to amazon": "https://www.amazon.com",
+    "open wikipedia": "https://www.wikipedia.org",
+    "go to wikipedia": "https://www.wikipedia.org",
+    "open reddit": "https://www.reddit.com",
+    "go to reddit": "https://www.reddit.com",
+    "open github": "https://www.github.com",
+    "go to github": "https://www.github.com",
+  }
+
+  // 1. Direct website navigation
+  if (directUrls[rawCmd]) {
+    await chrome.tabs.create({ url: directUrls[rawCmd], active: true })
+    console.log(`[ARGUS Background] Opened ${directUrls[rawCmd]}`)
+    return `Opened ${directUrls[rawCmd]} in a new tab.`
+  }
+
+  // 2. Direct URL commands (e.g. "open https://...")
+  if (rawCmd.startsWith("open http") || rawCmd.startsWith("go to http")) {
+    const url = rawCmd.replace(/^(open|go to)\s+/, "")
+    await chrome.tabs.create({ url, active: true })
+    return `Opened ${url} in a new tab.`
+  }
+
+  // 3. Forward in-page automation commands to the active tab's content script
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   if (!tab?.id) {
     throw new Error("No active browser tab found to run voice automation command.")
   }
 
-  const response = await chrome.tabs.sendMessage(tab.id, {
-    type: "ARGUS_RUN_COMMAND",
-    command: task.command,
-  })
+  try {
+    const response = await chrome.tabs.sendMessage(tab.id, {
+      type: "ARGUS_RUN_COMMAND",
+      command: task.command,
+    })
 
-  if (!response || !response.ok) {
-    throw new Error(response?.error || "Failed to execute command in active browser tab.")
+    if (!response || !response.ok) {
+      throw new Error(response?.error || "Failed to execute command in active browser tab.")
+    }
+
+    return response.result || `Command "${task.command}" dispatched to browser tab.`
+  } catch (err: any) {
+    // If content script was unreachable (e.g. on chrome://newtab), handle search as fallback
+    if (rawCmd.startsWith("search ") || rawCmd.startsWith("search for ")) {
+      const query = rawCmd.replace(/^search\s+(for\s+)?/, "")
+      await chrome.tabs.create({ url: `https://www.google.com/search?q=${encodeURIComponent(query)}`, active: true })
+      return `Searched Google for "${query}".`
+    }
+    throw err
   }
-
-  return response.result || `Command "${task.command}" dispatched to browser tab.`
 })
 

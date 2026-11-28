@@ -65,7 +65,7 @@ async def ai_query(payload: AIQueryPayload):
             detail="AI Assistant module not initialized. Check KIMI_API_KEY in .env.",
         )
 
-    response_text, intent, _ = assistant_engine.process(payload.query)
+    response_text, intent, *rest = assistant_engine.process(payload.query)
 
     if payload.speak_response:
         try:

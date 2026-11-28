@@ -14,8 +14,9 @@
 // -------------------- Raspberry Pi Server --------------------
 // Find the Raspberry Pi IP on your local Wi-Fi network using:
 //   hostname -I
+// Raspberry Pi host/IP ONLY (no http:// prefix; api_client.cpp adds http://)
 // Example: "192.168.1.50" or "10.28.160.146"
-#define PI_SERVER_IP    "http://10.42.197.202"
+#define PI_SERVER_IP    "10.42.197.202"
 
 // Port used by the Raspberry Pi FastAPI server
 #define PI_SERVER_PORT  8000

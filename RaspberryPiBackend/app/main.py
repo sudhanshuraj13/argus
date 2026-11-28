@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.core.config import settings
 from app.routers.ai_assistant import router as ai_assistant_router
 from app.routers.detect import router as detect_router
 from app.routers.distance import router as distance_router

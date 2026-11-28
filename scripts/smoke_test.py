@@ -1,0 +1,89 @@
+"""Lightweight smoke tests for ARGUS Raspberry Pi Backend & AI Assistant."""
+
+from __future__ import annotations
+
+import os
+import py_compile
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+AI_DIR = ROOT_DIR / "AI_Assistance_for_ARGUS"
+BACKEND_DIR = ROOT_DIR / "RaspberryPiBackend"
+
+
+def check_syntax() -> None:
+    py_files = [
+        p
+        for folder in (AI_DIR, BACKEND_DIR)
+        for p in folder.rglob("*.py")
+        if "__pycache__" not in p.parts
+    ]
+    for path in py_files:
+        py_compile.compile(str(path), doraise=True)
+    print(f"[PASS] Compiled {len(py_files)} Python files cleanly")
+
+
+def check_backend_app() -> None:
+    os.environ["LOAD_LOCAL_MODELS"] = "0"
+    os.environ["TTS_ENABLED"] = "0"
+    sys.path.insert(0, str(BACKEND_DIR))
+
+    from fastapi.testclient import TestClient
+    from app.core.config import settings
+    from app.main import create_app
+
+    assert settings.object_model_path.exists(), f"Missing {settings.object_model_path}"
+    assert settings.currency_model_path.exists(), f"Missing {settings.currency_model_path}"
+
+    app = create_app()
+    with TestClient(app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200 and health.json()["ok"] is True
+
+        dist = client.post("/distance", json={"distance": 45.0})
+        assert dist.status_code == 200 and dist.json()["obstacle_detected"] is True
+
+        pending = client.get("/voice/pending")
+        assert pending.status_code == 200 and pending.json()["ok"] is True
+
+    print("[PASS] Backend config, /health, /distance, and /voice/pending verified")
+
+
+def check_assistant_offline_fallback() -> None:
+    sys.path.insert(0, str(AI_DIR))
+    from assistant import AssistantEngine
+    from memory import MemoryManager
+
+    mem = MemoryManager(notes_file=str(AI_DIR / "argus_notes.json"))
+    vision = MagicMock()
+    vision.detect_objects.side_effect = RuntimeError("offline")
+    vision.detect_currency.side_effect = RuntimeError("offline")
+    vision.read_text_ocr.side_effect = RuntimeError("offline")
+    vision._capture_pil.return_value = MagicMock()
+
+    engine = AssistantEngine(memory=mem, vision=vision)
+    detector = MagicMock()
+    detector.object_model = object()
+    detector.currency_model = object()
+    detector.detect_objects.return_value = "Directly ahead: chair."
+    detector.detect_currency.return_value = "You are holding a 100 rupee note."
+    detector.read_text.return_value = "Text reads: EXIT"
+    engine._local_detector = detector
+
+    obj_resp, obj_intent, _ = engine._handle_object("what is ahead")
+    curr_resp, curr_intent, _ = engine._handle_currency("what note is this")
+    ocr_resp, ocr_intent, _ = engine._handle_ocr("read this")
+
+    assert obj_intent == "object" and "chair" in obj_resp
+    assert curr_intent == "currency" and "100 rupee" in curr_resp
+    assert ocr_intent == "ocr" and "EXIT" in ocr_resp
+    print("[PASS] Assistant offline YOLO/OCR string-return fallback verified")
+
+
+if __name__ == "__main__":
+    check_syntax()
+    check_backend_app()
+    check_assistant_offline_fallback()
+    print("VERDICT: PASS")

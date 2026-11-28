@@ -222,16 +222,21 @@ GPIO 17 ──┬── Button ── GND
 ### Step 2: Install on Pi
 
 ```bash
-git clone https://github.com/shivamkr1353/ARGUS.git
-cd ARGUS
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements_pi.txt
+git clone <your-repo-url>
+cd argus
+./setup_pi.sh
 ```
 
-> **System dependencies** (install once):
+Or manually inside `AI_Assistance_for_ARGUS/`:
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
+
+> **System dependencies** (installed automatically by `setup_pi.sh`):
 > ```bash
-> sudo apt update && sudo apt install -y portaudio19-dev python3-pyaudio mpv ffmpeg alsa-utils
+> sudo apt update && sudo apt install -y portaudio19-dev tesseract-ocr espeak-ng mpv alsa-utils libopenblas0
 > ```
 
 ### Step 3: Configure

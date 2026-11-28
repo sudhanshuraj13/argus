@@ -59,9 +59,9 @@ export const PROVIDER_OPTIONS: ProviderOption[] = [
     apiKeyField: "groqApiKey",
     apiKeyLabel: "Groq API key",
     models: [
-      { id: "openai/gpt-oss-120b", label: "GPT-OSS 120B" },
-      { id: "openai/gpt-oss-20b", label: "GPT-OSS 20B" },
+      { id: "llama-3.3-70b-versatile", label: "Llama 3.3 70B Versatile" },
       { id: "llama-3.1-8b-instant", label: "Llama 3.1 8B Instant" },
+      { id: "openai/gpt-oss-120b", label: "GPT-OSS 120B" },
       { id: "qwen/qwen3-32b", label: "Qwen3 32B" }
     ]
   }

@@ -8,10 +8,11 @@ TTS: Microsoft Edge TTS for natural-sounding voice output.
 
 import asyncio
 import io
-import tempfile
 import os
-import time
+import sys
+import tempfile
 import threading
+import time
 from typing import Optional, Tuple
 
 import speech_recognition as sr
@@ -89,7 +90,7 @@ class SpeechManager:
         except Exception:
             pass
 
-        return 1  # Default to index 1 on Windows rather than silent Sound Mapper index 0
+        return 1 if sys.platform == "win32" else None  # Use system default ALSA/Pulse mic on Linux/Pi
 
 
     def _transcribe_groq(self, audio: sr.AudioData) -> Optional[str]:

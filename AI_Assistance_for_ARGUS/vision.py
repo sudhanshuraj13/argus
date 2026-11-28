@@ -37,7 +37,7 @@ except ImportError:
 from config import (
     KIMI_API_KEY, KIMI_VISION_MODEL, KIMI_BASE_URL, SCENE_PROMPT,
     CURRENCY_PROMPT, OCR_PROMPT, OBJECT_PROMPT,
-    IMAGE_MAX_SIZE, ESP32_CAM_URL,
+    IMAGE_MAX_SIZE, ESP32_CAM_URL, ESP32_POLL_INTERVAL,
 )
 
 
@@ -125,7 +125,7 @@ class VisionModule:
                     with self._frame_lock:
                         self._latest_frame = img
                         self._last_frame_time = time.time()
-                time.sleep(0.1)
+                time.sleep(ESP32_POLL_INTERVAL)
             except Exception:
                 time.sleep(1.0)
 

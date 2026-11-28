@@ -60,18 +60,22 @@ def play_audio(audio_bytes: bytes) -> None:
             f.write(audio_bytes)
 
         if sys.platform == "linux":
-            for player in ["mpv --no-video", "ffplay -nodisp -autoexit"]:
-                cmd = f"{player} \"{tmp_path}\""
-                result = subprocess.run(
-                    cmd, shell=True,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-                if result.returncode == 0:
-                    return
-            subprocess.run(
-                ["aplay", tmp_path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            for player in (
+                ["mpv", "--no-video", "--really-quiet"],
+                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"],
+                ["mpg123", "-q"],
+                ["cvlc", "--play-and-exit", "--quiet"],
+            ):
+                try:
+                    result = subprocess.run(
+                        [*player, tmp_path],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    if result.returncode == 0:
+                        return
+                except FileNotFoundError:
+                    continue
         elif sys.platform == "win32":
             abs_path = os.path.abspath(tmp_path).replace("/", "\\")
             alias_name = f"my_audio_{int(time.time()*1000)}"
@@ -94,13 +98,31 @@ def play_audio(audio_bytes: bytes) -> None:
             pass
 
 
+def _speak_offline_espeak(text: str) -> bool:
+    """Offline Linux/Pi TTS fallback using espeak-ng or espeak when internet is unavailable."""
+    if sys.platform != "linux" or not text.strip():
+        return False
+    for cmd in ("espeak-ng", "espeak"):
+        try:
+            res = subprocess.run(
+                [cmd, "-s", "165", text],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode == 0:
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 def speak(speech_manager: SpeechManager, text: str) -> None:
-    """Synthesize text to speech and play it aloud."""
+    """Synthesize text to speech and play it aloud (with offline espeak fallback)."""
     print(f"  🔊 Speaking: {text[:80]}{'...' if len(text) > 80 else ''}")
     audio_bytes = speech_manager.synthesize(text)
     if audio_bytes:
         play_audio(audio_bytes)
-    else:
+    elif not _speak_offline_espeak(text):
         print("  ⚠️  TTS synthesis failed — text only.")
 
 
@@ -254,7 +276,7 @@ def run_interaction(assistant: AssistantEngine, speech: SpeechManager):
     # Step 2: Process through LangGraph Multi-Agent Assistant
     print("  🧠 Processing with LangGraph Multi-Agent Engine...")
     start = time.time()
-    response, intent, _extra = assistant.process(transcript)
+    response, intent, _extra, *metrics = assistant.process(transcript)
     elapsed = time.time() - start
     print(f"  ✅ Intent: {intent} | Response time: {elapsed:.1f}s")
     print(f"  💬 Response: {response}")

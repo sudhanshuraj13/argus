@@ -1,13 +1,13 @@
 [Unit]
-Description=ARGUS Assistive AI System
+Description=ARGUS Assistive Smart Glasses Service
 After=network-online.target sound.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=pi
-WorkingDirectory=/home/pi/ARGUS
-ExecStart=/home/pi/ARGUS/venv/bin/python main_headless.py
+WorkingDirectory=/home/pi/argus
+ExecStart=/home/pi/argus/run_pi.sh backend
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1

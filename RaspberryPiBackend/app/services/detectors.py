@@ -1,11 +1,7 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
-
 import cv2
 import numpy as np
-import torch
 from fastapi import HTTPException
 from ultralytics import YOLO
 
@@ -13,25 +9,22 @@ from app.core.config import settings
 from app.core.models import DetectionResult
 
 object_model: YOLO | None = None
-currency_model: Any | None = None
+currency_model: YOLO | None = None
 
 
 def load_models() -> None:
+    """Load lightweight Ultralytics YOLO models for objects (yolo11n) and currency (best.pt)."""
     global object_model, currency_model
 
-    if object_model is None:
-        object_model = YOLO(str(settings.object_model_path)) if settings.object_model_path.exists() else YOLO("yolov8s.pt")
+    if not settings.load_local_models:
+        return
 
-    if currency_model is None:
-        if settings.currency_model_path.exists():
-            currency_model = torch.hub.load(
-                "ultralytics/yolov5",
-                "custom",
-                path=str(settings.currency_model_path),
-                force_reload=False,
-            )
-        else:
-            currency_model = None
+    if object_model is None:
+        model_ref = str(settings.object_model_path) if settings.object_model_path.exists() else "yolo11n.pt"
+        object_model = YOLO(model_ref)
+
+    if currency_model is None and settings.currency_model_path.exists():
+        currency_model = YOLO(str(settings.currency_model_path))
 
 
 def decode_image(image_bytes: bytes) -> np.ndarray:
@@ -42,52 +35,47 @@ def decode_image(image_bytes: bytes) -> np.ndarray:
     return frame
 
 
-def analyze_object_frame(frame: np.ndarray) -> DetectionResult:
-    if object_model is None:
-        raise HTTPException(status_code=500, detail="Object model not loaded")
+def _run_yolo_detection(
+    model: YOLO | None,
+    missing_detail: str,
+    frame: np.ndarray,
+    imgsz: int,
+    conf: float,
+) -> DetectionResult:
+    if model is None:
+        raise HTTPException(status_code=500, detail=missing_detail)
 
-    results = object_model(frame, verbose=False)
+    results = model(frame, imgsz=imgsz, conf=conf, verbose=False)
     classes: list[str] = []
+    names = getattr(model, "names", {})
 
     for result in results:
         if result.boxes is None:
             continue
-        class_ids = result.boxes.cls.tolist()
-        classes.extend(object_model.names[int(class_id)] for class_id in class_ids)
+        for class_id in result.boxes.cls.tolist():
+            idx = int(class_id)
+            label = names.get(idx, str(idx)) if isinstance(names, dict) else names[idx]
+            classes.append(str(label))
 
-    annotated = results[0].plot() if results else frame
+    annotated = results[0].plot() if (settings.save_annotations and results) else None
     return DetectionResult(classes=sorted(set(classes)), count=len(classes), annotated_frame=annotated)
+
+
+def analyze_object_frame(frame: np.ndarray) -> DetectionResult:
+    return _run_yolo_detection(
+        object_model,
+        "Object model not loaded",
+        frame,
+        imgsz=settings.yolo_imgsz,
+        conf=settings.yolo_conf,
+    )
 
 
 def analyze_currency_frame(frame: np.ndarray) -> DetectionResult:
-    if currency_model is None:
-        raise HTTPException(status_code=500, detail="Currency model not loaded")
-
-    results = currency_model(frame)
-    classes: list[str] = []
-    annotated = frame
-
-    if hasattr(results, "pred") and hasattr(results, "render"):
-        rendered = results.render()
-        annotated = np.squeeze(rendered)
-        if hasattr(results, "xyxy") and results.xyxy:
-            names = getattr(currency_model, "names", {})
-            for det in results.xyxy[0].tolist():
-                class_id = int(det[5]) if len(det) > 5 else -1
-                if class_id >= 0:
-                    classes.append(names.get(class_id, str(class_id)))
-    else:
-        try:
-            rendered = results.render()
-            annotated = np.squeeze(rendered)
-        except Exception:
-            annotated = frame
-
-        if hasattr(results, "xyxy") and results.xyxy:
-            names = getattr(currency_model, "names", {})
-            for det in results.xyxy[0].tolist():
-                class_id = int(det[5]) if len(det) > 5 else -1
-                if class_id >= 0:
-                    classes.append(names.get(class_id, str(class_id)))
-
-    return DetectionResult(classes=sorted(set(classes)), count=len(classes), annotated_frame=annotated)
+    return _run_yolo_detection(
+        currency_model,
+        "Currency model not loaded",
+        frame,
+        imgsz=settings.currency_imgsz,
+        conf=0.18,
+    )

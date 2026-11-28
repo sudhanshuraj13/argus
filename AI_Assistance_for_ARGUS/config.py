@@ -11,8 +11,15 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 env_path = Path(__file__).resolve().parent / ".env"
+BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(dotenv_path=env_path)
 load_dotenv()
+
+
+def _resolve_local_path(raw_path: str) -> str:
+    """Resolve relative asset paths against AI_Assistance_for_ARGUS regardless of CWD."""
+    p = Path(raw_path)
+    return str(p if p.is_absolute() else (BASE_DIR / p))
 
 # ──────────────────────────────────────────────
 # API Configuration
@@ -27,14 +34,15 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3-turbo")
 # ──────────────────────────────────────────────
 # Model Configuration
 # ──────────────────────────────────────────────
-KIMI_TEXT_MODEL = "meta/llama-3.1-8b-instruct"
-KIMI_VISION_MODEL = "meta/llama-3.2-11b-vision-instruct"
+KIMI_TEXT_MODEL = os.getenv("KIMI_TEXT_MODEL", "meta/llama-3.3-70b-instruct")
+KIMI_VISION_MODEL = os.getenv("KIMI_VISION_MODEL", "meta/llama-3.2-11b-vision-instruct")
+GROQ_TEXT_MODEL = os.getenv("GROQ_TEXT_MODEL", "llama-3.3-70b-versatile")
 
 # ──────────────────────────────────────────────
 # Memory Configuration (reduced for lower RAM)
 # ──────────────────────────────────────────────
 MAX_CONVERSATION_HISTORY = 3
-NOTES_FILE = "argus_notes.json"
+NOTES_FILE = _resolve_local_path(os.getenv("NOTES_FILE", "argus_notes.json"))
 
 # ──────────────────────────────────────────────
 # Speech Configuration (Optimized timeouts & sensitivity)
@@ -56,6 +64,7 @@ MICROPHONE_INDEX = int(os.getenv("MICROPHONE_INDEX")) if os.getenv("MICROPHONE_I
 # Find its IP from the Serial Monitor after flashing.
 # Example: "http://192.168.1.100"
 ESP32_CAM_URL = os.getenv("ESP32_CAM_URL", "http://10.42.197.202")
+ESP32_POLL_INTERVAL = float(os.getenv("ESP32_POLL_INTERVAL", "0.4"))
 
 # ──────────────────────────────────────────────
 # Vision Configuration (smaller images for Pi)
@@ -90,7 +99,7 @@ ASSISTANT_SYSTEM_PROMPT = (
     "Keep spoken responses concise (1-2 friendly sentences)."
 )
 
-# ───────────────────────────────────────────t───
+# ──────────────────────────────────────────────
 # GPIO Multi-Button Configuration (Raspberry Pi)
 # ──────────────────────────────────────────────
 GPIO_BUTTON_PIN = int(os.getenv("GPIO_BUTTON_PIN", "17"))          # Main / Voice Assistant Trigger
@@ -102,8 +111,8 @@ GPIO_BUTTON_BOUNCE_MS = 300   # Debounce time in milliseconds
 # ──────────────────────────────────────────────
 # YOLO Offline Vision Configuration
 # ──────────────────────────────────────────────
-YOLO_OBJECT_MODEL = os.getenv("YOLO_OBJECT_MODEL", "yolo11n.pt")
-YOLO_CURRENCY_MODEL = os.getenv("YOLO_CURRENCY_MODEL", "best.pt")
+YOLO_OBJECT_MODEL = _resolve_local_path(os.getenv("YOLO_OBJECT_MODEL", "yolo11n.pt"))
+YOLO_CURRENCY_MODEL = _resolve_local_path(os.getenv("YOLO_CURRENCY_MODEL", "best.pt"))
 YOLO_CONFIDENCE = float(os.getenv("YOLO_CONFIDENCE", "0.25"))
 
 # ──────────────────────────────────────────────

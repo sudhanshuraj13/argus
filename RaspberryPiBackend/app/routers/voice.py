@@ -1,12 +1,11 @@
-from __future__ import annotations
-
 import collections
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from app.core.models import VoiceCommandPayload, VoiceResultPayload, VoiceTaskResponse
+from app.services.stt import stt_service
 from app.services.voice import voice_engine
 
 router = APIRouter()
@@ -14,6 +13,84 @@ router = APIRouter()
 # In-memory store for voice agent tasks
 tasks: dict[str, dict[str, Any]] = {}
 pending_queue: collections.deque[str] = collections.deque()
+
+
+@router.post("/voice/transcribe")
+async def transcribe_voice(request: Request):
+    """
+    Accepts raw audio WAV bytes from PC microphone client or ESP32 glasses.
+    Transcribes with Groq Whisper, routes through the LangGraph Multi-Agent Supervisor:
+    - If LangGraph classifies as 'browser' -> Queued to /voice/pending for Chrome Extension
+    - All other intents ('scene', 'currency', 'ocr', 'object', 'note', 'time', 'date', 'general')
+      are executed by their respective LangGraph subagents and spoken aloud via TTS.
+    """
+    audio_bytes = await request.body()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio payload received")
+
+    # 1. Transcribe via Groq Whisper STT
+    transcription = stt_service.transcribe(audio_bytes)
+    if not transcription:
+        return {
+            "ok": False,
+            "transcription": "",
+            "error": "No speech recognized or STT service unavailable"
+        }
+
+    # 2. Unified LangGraph Multi-Agent Processing
+    try:
+        from app.routers.ai_assistant import assistant_engine, init_ai_assistant
+        init_ai_assistant()
+        from app.routers.ai_assistant import assistant_engine as engine
+
+        if engine is not None:
+            response_text, intent, *rest = engine.process(transcription)
+
+            # If LangGraph classified as browser command, queue for Chrome Extension
+            if intent == "browser":
+                task_id = str(uuid.uuid4())
+                task_data = {
+                    "task_id": task_id,
+                    "command": transcription,
+                    "status": "pending",
+                    "result": None,
+                    "error": None,
+                }
+                tasks[task_id] = task_data
+                pending_queue.append(task_id)
+
+                print(f"[VOICE ROUTER] LangGraph routed browser task [{task_id}]: {transcription}")
+                return {
+                    "ok": True,
+                    "intent": "browser",
+                    "transcription": transcription,
+                    "task_id": task_id,
+                    "status": "pending",
+                    "message": "Command enqueued for Voice Agent Chrome extension",
+                }
+
+            # All other subagents (scene, currency, ocr, object, note, time, date, general)
+            try:
+                voice_engine.speak(response_text)
+            except Exception as e:
+                print(f"[VOICE ROUTER] TTS playback warning: {e}")
+
+            return {
+                "ok": True,
+                "intent": intent,
+                "transcription": transcription,
+                "response": response_text,
+            }
+
+    except Exception as e:
+        print(f"[VOICE ROUTER] LangGraph supervisor routing error: {e}")
+
+    return {
+        "ok": True,
+        "intent": "general",
+        "transcription": transcription,
+        "response": "Understood.",
+    }
 
 
 @router.post("/voice/command", response_model=VoiceTaskResponse)
