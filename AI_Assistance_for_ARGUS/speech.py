@@ -7,15 +7,18 @@ TTS: Microsoft Edge TTS for natural-sounding voice output.
 """
 
 import asyncio
+import ctypes
 import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
+import wave
 import zipfile
 from pathlib import Path
 from typing import Optional, Tuple
@@ -25,10 +28,106 @@ import edge_tts
 from openai import OpenAI
 
 from config import (
-    TTS_VOICE, TTS_RATE, LISTEN_TIMEOUT, PHRASE_TIME_LIMIT,
+    TTS_ENGINE, TTS_VOICE, TTS_RATE, TTS_VOLUME, LISTEN_TIMEOUT, PHRASE_TIME_LIMIT,
     ENERGY_THRESHOLD, GROQ_API_KEY, GROQ_BASE_URL, WHISPER_MODEL,
-    VOSK_MODEL_DIR, VOSK_MODEL_NAME,
+    VOSK_MODEL_DIR, VOSK_MODEL_NAME, PIPER_MODEL_DIR, PIPER_VOICE_MODEL,
 )
+
+
+def _piper_voice_urls(voice_id: str) -> Tuple[str, str]:
+    """Build HuggingFace rhasspy/piper-voices .onnx and .onnx.json URLs for a voice ID."""
+    parts = voice_id.strip().split("-")
+    if len(parts) >= 3:
+        locale, name, quality = parts[0], "-".join(parts[1:-1]), parts[-1]
+        lang = locale.split("_")[0]
+        rel = f"{lang}/{locale}/{name}/{quality}/{voice_id}"
+    else:
+        rel = f"en/en_US/lessac/medium/{voice_id}"
+    base = f"https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/{rel}"
+    return f"{base}.onnx", f"{base}.onnx.json"
+
+
+def _prepend_wav_silence(wav_bytes: bytes, pad_ms: int = 150) -> bytes:
+    """Prepend short silence so Bluetooth headsets wake cleanly without clipping the first word."""
+    if not wav_bytes or pad_ms <= 0:
+        return wav_bytes
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as src:
+            params = src.getparams()
+            frames = src.readframes(src.getnframes())
+        silent_frames = int(params.framerate * (pad_ms / 1000.0)) * params.nchannels * params.sampwidth
+        out = io.BytesIO()
+        with wave.open(out, "wb") as dst:
+            dst.setparams(params)
+            dst.writeframes((b"\x00" * silent_frames) + frames)
+        return out.getvalue()
+    except Exception:
+        return wav_bytes
+
+
+def play_audio_bytes(audio_bytes: bytes, suffix: str = ".wav", volume: int = TTS_VOLUME) -> bool:
+    """Play WAV/MP3 audio bytes through PipeWire/ALSA/macOS/Windows speakers."""
+    if not audio_bytes:
+        return False
+
+    tmp_path = os.path.join(tempfile.gettempdir(), f"argus_tts_{int(time.time() * 1000)}{suffix}")
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(audio_bytes)
+
+        if sys.platform == "linux":
+            vol_norm = max(0.2, min(2.0, volume / 100.0))
+            players = []
+            if suffix == ".wav":
+                players.append(["pw-play", f"--volume={vol_norm:.2f}"])
+                players.append(["paplay", f"--volume={int(65536 * min(1.5, vol_norm))}"])
+            players.extend([
+                ["mpv", "--no-video", "--really-quiet", f"--volume={volume}"],
+                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"],
+            ])
+            if suffix == ".wav":
+                players.append(["aplay", "-q"])
+            else:
+                players.append(["mpg123", "-q"])
+
+            for cmd in players:
+                try:
+                    res = subprocess.run([*cmd, tmp_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if res.returncode == 0:
+                        return True
+                except FileNotFoundError:
+                    continue
+        elif sys.platform == "win32":
+            if suffix == ".wav":
+                try:
+                    import winsound
+
+                    winsound.PlaySound(tmp_path, winsound.SND_FILENAME)
+                    return True
+                except Exception:
+                    pass
+            abs_path = os.path.abspath(tmp_path).replace("/", "\\")
+            alias_name = f"argus_audio_{int(time.time() * 1000)}"
+            try:
+                ctypes.windll.winmm.mciSendStringW(f'open "{abs_path}" type mpegvideo alias {alias_name}', None, 0, 0)
+                ctypes.windll.winmm.mciSendStringW(f"play {alias_name} wait", None, 0, 0)
+                ctypes.windll.winmm.mciSendStringW(f"close {alias_name}", None, 0, 0)
+                return True
+            except Exception as e:
+                print(f"[Audio] Native Windows playback failed: {e}")
+        elif sys.platform == "darwin":
+            res = subprocess.run(["afplay", tmp_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return res.returncode == 0
+    except Exception as e:
+        print(f"[Audio] Playback failed: {e}")
+    finally:
+        try:
+            time.sleep(0.08)
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+    return False
 
 
 class SpeechManager:
@@ -67,6 +166,12 @@ class SpeechManager:
         self._vosk_lock = threading.Lock()
         self._vosk_model = None
         self._vosk_last_fail = 0.0
+
+        # Shared lazy open-source Piper neural TTS state (offline human-like voice)
+        self._piper_lock = threading.Lock()
+        self._piper_voice = None
+        self._piper_last_fail = 0.0
+        self._piper_downloading = False
 
     # ── Speech-to-Text ───────────────────────────────────
 
@@ -274,11 +379,134 @@ class SpeechManager:
         except Exception:
             return False
 
-    # ── Text-to-Speech ───────────────────────────────────
+    # ── Text-to-Speech (Open-Source Piper Neural -> Edge-TTS Fallback) ──
+
+    def warm_up_piper_async(self) -> None:
+        """Download and load the Piper neural voice in a background daemon thread without blocking TTS."""
+        if self._piper_voice is not None or self._piper_downloading:
+            return
+        if (time.time() - self._piper_last_fail) < 300.0:
+            return
+        self._piper_downloading = True
+
+        def _worker():
+            try:
+                self._get_piper_voice(allow_download=True)
+            finally:
+                self._piper_downloading = False
+
+        threading.Thread(target=_worker, name="ARGUS-Piper-Warmup", daemon=True).start()
+
+    def _get_piper_voice(self, allow_download: bool = False):
+        """Load the MIT-licensed Piper neural ONNX voice (downloading only when allow_download=True)."""
+        if self._piper_voice is not None:
+            return self._piper_voice
+
+        with self._piper_lock:
+            if self._piper_voice is not None:
+                return self._piper_voice
+            if (time.time() - self._piper_last_fail) < 300.0:
+                return None
+
+            try:
+                from piper import PiperVoice  # type: ignore
+            except ImportError:
+                self._piper_last_fail = time.time()
+                return None
+
+            model_dir = Path(PIPER_MODEL_DIR)
+            onnx_path = model_dir / f"{PIPER_VOICE_MODEL}.onnx"
+            json_path = model_dir / f"{PIPER_VOICE_MODEL}.onnx.json"
+
+            if not (onnx_path.exists() and json_path.exists()):
+                if not allow_download:
+                    return None
+                model_dir.mkdir(parents=True, exist_ok=True)
+                onnx_url, json_url = _piper_voice_urls(PIPER_VOICE_MODEL)
+                try:
+                    print(f"[SpeechManager] Downloading open-source Piper voice ({PIPER_VOICE_MODEL})...")
+                    for url, dest in ((json_url, json_path), (onnx_url, onnx_path)):
+                        tmp = Path(f"{dest}.tmp")
+                        req = urllib.request.Request(url, headers={"User-Agent": "ARGUS/1.0"})
+                        with urllib.request.urlopen(req, timeout=240) as resp, open(tmp, "wb") as out:
+                            shutil.copyfileobj(resp, out, length=65536)
+                        tmp.replace(dest)
+                    print(f"[SpeechManager] Open-source neural voice ready: {onnx_path.name}")
+                except Exception as exc:
+                    print(f"[SpeechManager] Piper voice download skipped ({exc})")
+                    self._piper_last_fail = time.time()
+                    return None
+
+            try:
+                self._piper_voice = PiperVoice.load(str(onnx_path))
+                return self._piper_voice
+            except Exception as exc:
+                print(f"[SpeechManager] Piper voice load notice: {exc}")
+                self._piper_last_fail = time.time()
+                return None
+
+    def synthesize_piper(self, text: str) -> Optional[bytes]:
+        """Synthesize natural offline speech as normalized WAV bytes via open-source Piper."""
+        if not text or not text.strip():
+            return None
+        # Piper English voice models cannot pronounce Devanagari script; let Edge-TTS handle Hindi
+        if any("\u0900" <= char <= "\u097f" for char in text):
+            return None
+
+        voice = self._get_piper_voice(allow_download=False)
+        if voice is None:
+            self.warm_up_piper_async()
+            return None
+
+        try:
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wav_file:
+                try:
+                    from piper import SynthesisConfig  # type: ignore
+
+                    syn_cfg = SynthesisConfig(
+                        volume=max(0.8, min(1.8, TTS_VOLUME / 100.0)),
+                        length_scale=1.0,
+                        noise_scale=0.667,
+                        noise_w_scale=0.8,
+                        normalize_audio=True,
+                    )
+                    voice.synthesize_wav(text, wav_file, syn_config=syn_cfg)
+                except ImportError:
+                    voice.synthesize_wav(text, wav_file)
+            return _prepend_wav_silence(buf.getvalue(), pad_ms=150)
+        except Exception as exc:
+            print(f"[SpeechManager] Piper synthesis notice: {exc}")
+            return None
+
+    def synthesize_best(self, text: str) -> Optional[Tuple[bytes, str]]:
+        """
+        Synthesize speech using the cleanest available neural TTS engine.
+        Returns (audio_bytes, file_extension) or None if all neural engines fail.
+        """
+        if not text or not text.strip():
+            return None
+
+        engine = TTS_ENGINE.lower().strip()
+        if engine == "espeak":
+            return None
+
+        if engine in {"auto", "piper"}:
+            wav_bytes = self.synthesize_piper(text)
+            if wav_bytes:
+                return wav_bytes, ".wav"
+            if engine == "piper":
+                return None
+
+        if engine in {"auto", "edge"}:
+            mp3_bytes = self.synthesize(text)
+            if mp3_bytes:
+                return mp3_bytes, ".mp3"
+        return None
 
     def synthesize(self, text: str) -> Optional[bytes]:
         """
-        Convert text to speech audio bytes (MP3 format).
+        Convert text to speech audio bytes (MP3 format via Edge-TTS).
         Returns raw MP3 bytes or None on failure.
         """
         if not text or not text.strip():

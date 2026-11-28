@@ -55,8 +55,12 @@ NOTES_FILE = _resolve_local_path(os.getenv("NOTES_FILE", "argus_notes.json"))
 # ──────────────────────────────────────────────
 # Speech Configuration (Optimized timeouts & sensitivity)
 # ──────────────────────────────────────────────
-TTS_VOICE = "en-US-AriaNeural"
-TTS_RATE = "+10%"
+TTS_ENGINE = os.getenv("TTS_ENGINE", "auto")  # auto (piper -> edge -> espeak) | piper | edge | espeak
+PIPER_VOICE_MODEL = os.getenv("PIPER_VOICE_MODEL", "en_US-lessac-medium")
+PIPER_MODEL_DIR = _resolve_local_path(os.getenv("PIPER_MODEL_DIR", "models/piper"))
+TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AriaNeural")
+TTS_RATE = os.getenv("TTS_RATE", "+10%")
+TTS_VOLUME = int(os.getenv("TTS_VOLUME", "130"))
 LISTEN_TIMEOUT = int(os.getenv("LISTEN_TIMEOUT", "10"))
 PHRASE_TIME_LIMIT = int(os.getenv("PHRASE_TIME_LIMIT", "12"))
 ENERGY_THRESHOLD = int(os.getenv("ENERGY_THRESHOLD", "300"))

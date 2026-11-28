@@ -147,10 +147,12 @@ class WakeWordService:
             print("[WAKE WORD] SpeechManager unavailable — wake word disabled.")
             return
 
-        # Pre-warm local 0-token Vosk model in background so wake listening never burns API tokens
+        # Pre-warm local 0-token Vosk model and open-source Piper neural voice in background
         if settings.wake_word_engine.lower().strip() != "cloud" and hasattr(speech_mgr, "_get_vosk_model"):
             if speech_mgr._get_vosk_model() is not None:
                 print("[WAKE WORD] Local offline Vosk detector active (0 API tokens used while listening)")
+        if hasattr(speech_mgr, "warm_up_piper_async"):
+            speech_mgr.warm_up_piper_async()
 
         no_mic_logged = False
         calibrated = False

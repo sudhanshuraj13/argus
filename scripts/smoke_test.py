@@ -164,7 +164,40 @@ def check_wake_word_and_vision_config() -> None:
     assert ai_cfg.GROQ_TEXT_MODEL == "qwen/qwen3.8-27b"
     assert ai_cfg.GROQ_ROUTER_MODEL == "openai/gpt-oss-20b"
     assert ai_cfg.GROQ_FALLBACK_TEXT_MODEL == "openai/gpt-oss-120b"
-    print("[PASS] Zero-token Vosk wake-word, fast-path router, and open-source model config verified")
+
+    # Verify Piper open-source voice URL builder, Bluetooth silence pre-roll, and neural TTS routing
+    import io
+    import wave
+    from unittest.mock import patch
+    import speech as ai_speech
+    from app.services.voice import VoiceEngine
+
+    onnx_url, json_url = ai_speech._piper_voice_urls("en_US-lessac-medium")
+    assert onnx_url.endswith("/en/en_US/lessac/medium/en_US-lessac-medium.onnx"), onnx_url
+    assert json_url.endswith("/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json"), json_url
+
+    raw_wav = io.BytesIO()
+    with wave.open(raw_wav, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x01\x00" * 1600)
+    padded = ai_speech._prepend_wav_silence(raw_wav.getvalue(), pad_ms=150)
+    with wave.open(io.BytesIO(padded), "rb") as pwf:
+        assert pwf.getnframes() == 1600 + 2400
+
+    ve = VoiceEngine()
+    ve.enabled = True
+    fake_tts_mgr = MagicMock()
+    fake_tts_mgr.synthesize_best.return_value = (padded, ".wav")
+    with patch.object(ve, "_get_speech_manager", return_value=fake_tts_mgr), patch.object(
+        ai_speech, "play_audio_bytes", return_value=True
+    ) as mock_play:
+        ve.speak("Hello friend")
+        mock_play.assert_called_once()
+        assert mock_play.call_args.kwargs["suffix"] == ".wav"
+
+    print("[PASS] Zero-token Vosk wake-word, Piper neural TTS, fast-path router, and model config verified")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,9 @@ class Settings:
     yolo_conf: float = float(os.getenv("YOLO_CONFIDENCE", "0.25"))
     save_annotations: bool = os.getenv("SAVE_ANNOTATIONS", "0") in {"1", "true", "True"}
     tts_enabled: bool = os.getenv("TTS_ENABLED", "1") not in {"0", "false", "False"}
+    tts_engine: str = os.getenv("TTS_ENGINE", "auto")
+    tts_volume: int = int(os.getenv("TTS_VOLUME", "130"))
+    piper_voice_model: str = os.getenv("PIPER_VOICE_MODEL", "en_US-lessac-medium")
     wake_word_enabled: bool = os.getenv("WAKE_WORD_ENABLED", "1") not in {"0", "false", "False"}
     wake_word_phrase: str = os.getenv("WAKE_WORD_PHRASE", "hey argus")
     wake_word_engine: str = os.getenv("WAKE_WORD_ENGINE", "vosk")

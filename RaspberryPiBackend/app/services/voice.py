@@ -3,24 +3,49 @@ from __future__ import annotations
 import subprocess
 import sys
 import threading
+from pathlib import Path
+from typing import Any
 
 from app.core.config import settings
 
+AI_ASSISTANCE_DIR = Path(__file__).resolve().parents[3] / "AI_Assistance_for_ARGUS"
+if str(AI_ASSISTANCE_DIR) not in sys.path:
+    sys.path.insert(0, str(AI_ASSISTANCE_DIR))
+
 
 class VoiceEngine:
-    """Thread-safe TTS engine for Raspberry Pi (espeak-ng/espeak) and desktop (pyttsx3)."""
+    """
+    Thread-safe TTS engine prioritizing natural open-source neural speech:
+      1. Offline open-source Piper neural voice (en_US-lessac-medium via PipeWire/ALSA)
+      2. Free Edge-TTS neural fallback (en-US-AriaNeural / hi-IN-SwaraNeural)
+      3. Last-resort offline eSpeak-NG / pyttsx3
+    """
 
     def __init__(self) -> None:
         self.enabled = settings.tts_enabled
         self._lock = threading.Lock()
         self._engine = None
-        if self.enabled and sys.platform != "linux":
-            try:
-                import pyttsx3  # type: ignore
+        self._speech_mgr: Any | None = None
 
-                self._engine = pyttsx3.init()
-            except Exception:
-                self._engine = None
+    def _get_speech_manager(self):
+        """Reuse ai_assistant.speech_manager when available to avoid duplicate models."""
+        try:
+            from app.routers import ai_assistant
+
+            if ai_assistant.speech_manager is not None:
+                return ai_assistant.speech_manager
+        except Exception:
+            pass
+
+        if self._speech_mgr is None:
+            try:
+                from speech import SpeechManager
+
+                self._speech_mgr = SpeechManager()
+            except Exception as exc:
+                print(f"[VOICE] SpeechManager TTS init notice: {exc}")
+                return None
+        return self._speech_mgr
 
     def speak(self, text: str) -> None:
         if not self.enabled or not text or not text.strip():
@@ -29,11 +54,24 @@ class VoiceEngine:
             return
 
         with self._lock:
+            mgr = self._get_speech_manager()
+            if mgr is not None:
+                try:
+                    from speech import play_audio_bytes
+
+                    synth = mgr.synthesize_best(text)
+                    if synth is not None:
+                        audio_bytes, suffix = synth
+                        if play_audio_bytes(audio_bytes, suffix=suffix, volume=settings.tts_volume):
+                            return
+                except Exception as exc:
+                    print(f"[VOICE] Neural TTS playback notice: {exc}")
+
             if sys.platform == "linux":
                 for cmd in ("espeak-ng", "espeak"):
                     try:
                         res = subprocess.run(
-                            [cmd, "-s", "165", text],
+                            [cmd, "-s", "155", "-g", "3", "-p", "48", "-a", "180", text],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                         )
@@ -41,6 +79,14 @@ class VoiceEngine:
                             return
                     except FileNotFoundError:
                         continue
+
+            if self._engine is None and sys.platform != "linux":
+                try:
+                    import pyttsx3  # type: ignore
+
+                    self._engine = pyttsx3.init()
+                except Exception:
+                    self._engine = None
 
             if self._engine is not None:
                 try:

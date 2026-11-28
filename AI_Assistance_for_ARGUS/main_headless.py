@@ -31,7 +31,7 @@ if sys.platform == "win32":
 import config
 
 from memory import MemoryManager
-from speech import SpeechManager
+from speech import SpeechManager, play_audio_bytes
 from vision import VisionModule
 from assistant import AssistantEngine
 from yolo_detector import YOLODetector
@@ -46,66 +46,21 @@ except (ImportError, RuntimeError):
 
 
 # ═══════════════════════════════════════════════════════
-# Audio Playback — plays MP3 bytes through system speaker
+# Audio Playback — delegates to shared speech.play_audio_bytes
 # ═══════════════════════════════════════════════════════
-def play_audio(audio_bytes: bytes) -> None:
-    """Save MP3 bytes to a temp file and play via system audio player."""
-    if not audio_bytes:
-        return
-
-    tmp_filename = f"argus_tts_{int(time.time()*1000)}.mp3"
-    tmp_path = os.path.join(tempfile.gettempdir(), tmp_filename)
-    try:
-        with open(tmp_path, "wb") as f:
-            f.write(audio_bytes)
-
-        if sys.platform == "linux":
-            for player in (
-                ["mpv", "--no-video", "--really-quiet"],
-                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"],
-                ["mpg123", "-q"],
-                ["cvlc", "--play-and-exit", "--quiet"],
-            ):
-                try:
-                    result = subprocess.run(
-                        [*player, tmp_path],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    if result.returncode == 0:
-                        return
-                except FileNotFoundError:
-                    continue
-        elif sys.platform == "win32":
-            abs_path = os.path.abspath(tmp_path).replace("/", "\\")
-            alias_name = f"my_audio_{int(time.time()*1000)}"
-            try:
-                ctypes.windll.winmm.mciSendStringW(f'open "{abs_path}" type mpegvideo alias {alias_name}', None, 0, 0)
-                ctypes.windll.winmm.mciSendStringW(f'play {alias_name} wait', None, 0, 0)
-                ctypes.windll.winmm.mciSendStringW(f'close {alias_name}', None, 0, 0)
-            except Exception as e:
-                print(f"[Audio] Native Windows playback failed: {e}")
-        elif sys.platform == "darwin":
-            subprocess.run(["afplay", tmp_path])
-    except Exception as e:
-        print(f"[Audio] Playback failed: {e}")
-    finally:
-        try:
-            time.sleep(0.1)
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+def play_audio(audio_bytes: bytes, suffix: str = ".mp3") -> None:
+    """Play WAV/MP3 audio bytes through the system speaker."""
+    play_audio_bytes(audio_bytes, suffix=suffix)
 
 
 def _speak_offline_espeak(text: str) -> bool:
-    """Offline Linux/Pi TTS fallback using espeak-ng or espeak when internet is unavailable."""
+    """Offline Linux/Pi TTS fallback using espeak-ng or espeak when neural TTS is unavailable."""
     if sys.platform != "linux" or not text.strip():
         return False
     for cmd in ("espeak-ng", "espeak"):
         try:
             res = subprocess.run(
-                [cmd, "-s", "165", text],
+                [cmd, "-s", "155", "-g", "3", "-p", "48", "-a", "180", text],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -117,12 +72,14 @@ def _speak_offline_espeak(text: str) -> bool:
 
 
 def speak(speech_manager: SpeechManager, text: str) -> None:
-    """Synthesize text to speech and play it aloud (with offline espeak fallback)."""
+    """Synthesize text via open-source Piper neural TTS -> Edge-TTS -> eSpeak fallback."""
     print(f"  🔊 Speaking: {text[:80]}{'...' if len(text) > 80 else ''}")
-    audio_bytes = speech_manager.synthesize(text)
-    if audio_bytes:
-        play_audio(audio_bytes)
-    elif not _speak_offline_espeak(text):
+    synth = speech_manager.synthesize_best(text)
+    if synth:
+        audio_bytes, suffix = synth
+        if play_audio_bytes(audio_bytes, suffix=suffix):
+            return
+    if not _speak_offline_espeak(text):
         print("  ⚠️  TTS synthesis failed — text only.")
 
 
