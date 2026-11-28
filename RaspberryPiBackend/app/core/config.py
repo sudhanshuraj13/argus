@@ -28,6 +28,8 @@ class Settings:
     yolo_conf: float = float(os.getenv("YOLO_CONFIDENCE", "0.25"))
     save_annotations: bool = os.getenv("SAVE_ANNOTATIONS", "0") in {"1", "true", "True"}
     tts_enabled: bool = os.getenv("TTS_ENABLED", "1") not in {"0", "false", "False"}
+    wake_word_enabled: bool = os.getenv("WAKE_WORD_ENABLED", "1") not in {"0", "false", "False"}
+    wake_word_phrase: str = os.getenv("WAKE_WORD_PHRASE", "hey argus")
     obstacle_distance_cm: float = float(os.getenv("OBSTACLE_DISTANCE_CM", "80"))
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")
     whisper_model: str = os.getenv("WHISPER_MODEL", "whisper-large-v3-turbo")

@@ -101,14 +101,16 @@
 #define PI_SERVER_PORT        8000
 #define PI_FALLBACK_IP        "10.136.50.100"
 
-// Update these 3 GPIO numbers to match the pins your Orange, Yellow, Green wires use!
-#define BUTTON_VOICE_PIN      13    // Button 1 -> Voice AI Assistant (/ai/trigger/voice)
-#define BUTTON_CURRENCY_PIN   12    // Button 2 -> Currency Scan      (/ai/trigger/currency)
-#define BUTTON_OBJECT_PIN     14    // Button 3 -> Object/Scene Scan  (/ai/trigger/object)
+// 3 Momentary Glasses Buttons (confirmed GPIO 12, 13, 14 -> active LOW to GND)
+// GPIO 12: OCR | GPIO 13: Currency | GPIO 14: Object
+// Voice AI & Scene Description run continuously via the "Hey ARGUS" wake word on Pi.
+#define BUTTON_OCR_PIN        12    // Button 1 -> OCR Text Reader  (/ai/trigger/ocr)
+#define BUTTON_CURRENCY_PIN   13    // Button 2 -> Currency Scan    (/ai/trigger/currency)
+#define BUTTON_OBJECT_PIN     14    // Button 3 -> Object Detection (/ai/trigger/object)
 #define BUTTON_DEBOUNCE_MS    60
 
-// Set true during wiring check to print ANY GPIO pin (12..33) pulled LOW in Serial Monitor
-#define BUTTON_PIN_SCAN_DEBUG true
+// Set true only if you re-wire buttons and want to scan pins in Serial Monitor
+#define BUTTON_PIN_SCAN_DEBUG false
 
 // =====================================================================
 // 3. LIDAR GLOBALS & PROTOCOL ----------------------------------------
@@ -555,7 +557,7 @@ struct GlassButton {
 };
 
 GlassButton glassButtons[3] = {
-  { BUTTON_VOICE_PIN,    "VOICE AI", "/ai/trigger/voice",    HIGH, HIGH, 0 },
+  { BUTTON_OCR_PIN,      "OCR",      "/ai/trigger/ocr",      HIGH, HIGH, 0 },
   { BUTTON_CURRENCY_PIN, "CURRENCY", "/ai/trigger/currency", HIGH, HIGH, 0 },
   { BUTTON_OBJECT_PIN,   "OBJECT",   "/ai/trigger/object",   HIGH, HIGH, 0 },
 };

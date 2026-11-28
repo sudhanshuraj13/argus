@@ -124,7 +124,7 @@ async def ai_query(payload: AIQueryPayload):
     if assistant_engine is None:
         raise HTTPException(
             status_code=500,
-            detail="AI Assistant module not initialized. Check KIMI_API_KEY in .env.",
+            detail="AI Assistant module not initialized. Check GROQ_API_KEY or KIMI_API_KEY in .env.",
         )
 
     response_text, intent, *rest = assistant_engine.process(payload.query)
@@ -146,7 +146,7 @@ async def ai_scene_description(request: Request):
     if assistant_engine is None:
         raise HTTPException(
             status_code=500,
-            detail="AI Assistant module not initialized. Check KIMI_API_KEY in .env.",
+            detail="AI Assistant module not initialized. Check GROQ_API_KEY or KIMI_API_KEY in .env.",
         )
 
     custom_frame = None

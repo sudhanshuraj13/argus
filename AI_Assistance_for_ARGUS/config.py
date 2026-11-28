@@ -35,8 +35,9 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3-turbo")
 # Model Configuration
 # ──────────────────────────────────────────────
 KIMI_TEXT_MODEL = os.getenv("KIMI_TEXT_MODEL", "meta/llama-3.3-70b-instruct")
-KIMI_VISION_MODEL = os.getenv("KIMI_VISION_MODEL", "meta/llama-3.2-11b-vision-instruct")
+KIMI_VISION_MODEL = os.getenv("KIMI_VISION_MODEL", "qwen/qwen3.8-27b")
 GROQ_TEXT_MODEL = os.getenv("GROQ_TEXT_MODEL", "llama-3.3-70b-versatile")
+GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 
 # ──────────────────────────────────────────────
 # Memory Configuration (reduced for lower RAM)

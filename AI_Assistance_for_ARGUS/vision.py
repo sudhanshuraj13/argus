@@ -13,6 +13,7 @@ Cross-platform: Windows (DirectShow), Linux/Pi (V4L2), macOS (AVFoundation).
 import base64
 import io
 import ipaddress
+import re
 import socket
 import sys
 import threading
@@ -38,6 +39,7 @@ except ImportError:
 
 # Import config
 from config import (
+    GROQ_API_KEY, GROQ_BASE_URL, GROQ_VISION_MODEL,
     KIMI_API_KEY, KIMI_VISION_MODEL, KIMI_BASE_URL, SCENE_PROMPT,
     CURRENCY_PROMPT, OCR_PROMPT, OBJECT_PROMPT,
     IMAGE_MAX_SIZE, ESP32_CAM_URL, ESP32_POLL_INTERVAL,
@@ -66,14 +68,27 @@ class VisionModule:
 
     def __init__(
         self,
-        api_key: str = KIMI_API_KEY,
-        model_name: str = KIMI_VISION_MODEL,
-        base_url: str = KIMI_BASE_URL,
+        api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
+        base_url: Optional[str] = None,
         esp32_url: str = ESP32_CAM_URL,
     ):
+        if api_key is None:
+            if GROQ_API_KEY:
+                api_key = GROQ_API_KEY
+                base_url = base_url or GROQ_BASE_URL
+                model_name = model_name or GROQ_VISION_MODEL
+            else:
+                api_key = KIMI_API_KEY
+                base_url = base_url or KIMI_BASE_URL
+                model_name = model_name or KIMI_VISION_MODEL
+        else:
+            base_url = base_url or KIMI_BASE_URL
+            model_name = model_name or KIMI_VISION_MODEL
+
         if not api_key:
             raise ValueError(
-                "KIMI_API_KEY is not set. "
+                "GROQ_API_KEY or KIMI_API_KEY is not set. "
                 "Please add it to your .env file."
             )
         self.client = OpenAI(api_key=api_key, base_url=base_url)
@@ -440,8 +455,9 @@ class VisionModule:
                 temperature=0.3,
             )
             t_api = time.time() - t0
-            print(f"    [Vision] Llama API request took {t_api:.2f}s")
-            description = response.choices[0].message.content.strip()
+            print(f"    [Vision] Vision API ({self.model_name}) took {t_api:.2f}s")
+            raw_text = response.choices[0].message.content or ""
+            description = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
             if not description:
                 description = "I captured an image but could not generate a description. Please try again."
                 

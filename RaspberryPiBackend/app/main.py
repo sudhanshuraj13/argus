@@ -32,9 +32,19 @@ def create_app() -> FastAPI:
     @app.on_event("startup")
     def startup_event() -> None:
         load_models()
+        if settings.wake_word_enabled:
+            from app.services.wake_word import wake_word_service
+
+            wake_word_service.start()
         print("ARGUS backend started")
         print(f"Object model path: {settings.object_model_path}")
         print(f"Currency model path: {settings.currency_model_path}")
+
+    @app.on_event("shutdown")
+    def shutdown_event() -> None:
+        from app.services.wake_word import wake_word_service
+
+        wake_word_service.stop()
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -45,6 +55,7 @@ def create_app() -> FastAPI:
             "object_model_loaded": object_model is not None,
             "currency_model_loaded": currency_model is not None,
             "tts_enabled": settings.tts_enabled,
+            "wake_word_enabled": settings.wake_word_enabled,
         }
 
     return app

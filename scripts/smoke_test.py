@@ -28,6 +28,7 @@ def check_syntax() -> None:
 def check_backend_app() -> None:
     os.environ["LOAD_LOCAL_MODELS"] = "0"
     os.environ["TTS_ENABLED"] = "0"
+    os.environ["WAKE_WORD_ENABLED"] = "0"
     sys.path.insert(0, str(BACKEND_DIR))
 
     from fastapi.testclient import TestClient
@@ -111,9 +112,32 @@ def check_esp32_autodiscovery() -> None:
     print("[PASS] ESP32-CAM mDNS / auto-discovery verified")
 
 
+def check_wake_word_and_vision_config() -> None:
+    sys.path.insert(0, str(BACKEND_DIR))
+    sys.path.insert(0, str(AI_DIR))
+    from app.services.wake_word import extract_wake_command
+    import config as ai_cfg
+
+    matched, cmd = extract_wake_command("Hey ARGUS, describe the scene!")
+    assert matched and cmd == "describe the scene!", (matched, cmd)
+
+    matched2, cmd2 = extract_wake_command("hey august what time is it")
+    assert matched2 and cmd2 == "what time is it", (matched2, cmd2)
+
+    matched3, cmd3 = extract_wake_command("Hey Argus")
+    assert matched3 and cmd3 == "", (matched3, cmd3)
+
+    matched4, _ = extract_wake_command("hello everyone how are you")
+    assert not matched4
+
+    assert ai_cfg.GROQ_VISION_MODEL == "qwen/qwen3.8-27b"
+    print("[PASS] 'Hey ARGUS' wake-word parser and live vision config verified")
+
+
 if __name__ == "__main__":
     check_syntax()
     check_backend_app()
     check_assistant_offline_fallback()
     check_esp32_autodiscovery()
+    check_wake_word_and_vision_config()
     print("VERDICT: PASS")
