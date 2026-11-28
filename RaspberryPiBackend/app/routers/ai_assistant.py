@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import io
 import sys
+import threading
+import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
+import numpy as np
 from fastapi import APIRouter, HTTPException, Request
+from PIL import Image
 from pydantic import BaseModel
 
 # Add AI_Assistance_for_ARGUS directory to python path if not present
@@ -16,22 +21,39 @@ if str(AI_ASSISTANCE_DIR) not in sys.path:
 assistant_engine: Any | None = None
 memory_manager: Any | None = None
 vision_module: Any | None = None
+speech_manager: Any | None = None
+_trigger_lock = threading.Lock()
+_cached_esp32_url: str = ""
+
+CURRENCY_LABELS = {
+    "0": "coin",
+    "5": "5 rupee",
+    "10": "10 rupee",
+    "20": "20 rupee",
+    "50": "50 rupee",
+    "100": "100 rupee",
+    "200": "200 rupee",
+    "500": "500 rupee",
+}
 
 
 def init_ai_assistant() -> None:
-    global assistant_engine, memory_manager, vision_module
+    global assistant_engine, memory_manager, vision_module, speech_manager
     if assistant_engine is not None:
         return
 
     try:
         from dotenv import load_dotenv
+
         load_dotenv(AI_ASSISTANCE_DIR / ".env")
 
         from assistant import AssistantEngine
         from memory import MemoryManager
+        from speech import SpeechManager
         from vision import VisionModule
 
         memory_manager = MemoryManager()
+        speech_manager = SpeechManager()
         try:
             vision_module = VisionModule()
         except Exception as e:
@@ -42,6 +64,46 @@ def init_ai_assistant() -> None:
         print("[AI ROUTER] AI Assistance module initialized successfully")
     except Exception as e:
         print(f"[AI ROUTER] Failed to initialize AI Assistance module: {e}")
+
+
+def _speak_response(text: str) -> None:
+    if not text:
+        return
+    try:
+        from app.services.voice import voice_engine
+
+        voice_engine.speak(text)
+    except Exception as e:
+        print(f"[AI ROUTER] Voice playback warning: {e}")
+
+
+def _capture_pil_from_glasses() -> Image.Image:
+    """Grab the latest ESP32-CAM frame using VisionModule cache or direct auto-discovery."""
+    global _cached_esp32_url
+    init_ai_assistant()
+
+    if vision_module is not None:
+        return vision_module._capture_pil()
+
+    import requests
+    from config import ESP32_CAM_URL
+    from vision import VisionModule
+
+    if not _cached_esp32_url or not VisionModule.check_esp32(_cached_esp32_url):
+        preferred = "" if not ESP32_CAM_URL or ESP32_CAM_URL.lower() == "auto" else ESP32_CAM_URL
+        found = VisionModule.discover_esp32(preferred_url=preferred)
+        if not found:
+            raise RuntimeError("ESP32-CAM not found on network.")
+        _cached_esp32_url = found
+
+    resp = requests.get(f"{_cached_esp32_url}/capture", timeout=(3.0, 6.0))
+    resp.raise_for_status()
+    return Image.open(io.BytesIO(resp.content)).convert("RGB")
+
+
+def _pil_to_bgr(pil_image: Image.Image) -> np.ndarray:
+    rgb = np.array(pil_image.convert("RGB"))
+    return rgb[:, :, ::-1].copy()
 
 
 router = APIRouter(prefix="/ai", tags=["AI Assistant"])
@@ -68,12 +130,7 @@ async def ai_query(payload: AIQueryPayload):
     response_text, intent, *rest = assistant_engine.process(payload.query)
 
     if payload.speak_response:
-        try:
-            from app.services.voice import voice_engine
-
-            voice_engine.speak(response_text)
-        except Exception as e:
-            print(f"[AI ROUTER] Voice playback warning: {e}")
+        _speak_response(response_text)
 
     return {
         "ok": True,
@@ -107,12 +164,7 @@ async def ai_scene_description(request: Request):
     else:
         description, intent, _ = assistant_engine._handle_scene("Describe my surroundings")
 
-    try:
-        from app.services.voice import voice_engine
-
-        voice_engine.speak(description)
-    except Exception as e:
-        print(f"[AI ROUTER] Voice playback warning: {e}")
+    _speak_response(description)
 
     return {
         "ok": True,
@@ -120,6 +172,132 @@ async def ai_scene_description(request: Request):
         "intent": intent,
         "description": description,
     }
+
+
+@router.post("/trigger/{action}")
+def trigger_glasses_button(action: str):
+    """
+    Hardware button trigger endpoint for the 3 momentary buttons on the glasses.
+    Actions: voice | currency | object | scene | ocr
+    """
+    action = action.lower().strip()
+    if action not in {"voice", "currency", "object", "scene", "ocr"}:
+        raise HTTPException(status_code=400, detail=f"Unsupported button action: {action}")
+
+    if not _trigger_lock.acquire(blocking=False):
+        return {"ok": False, "action": action, "message": "Another button action is already running."}
+
+    try:
+        init_ai_assistant()
+
+        if action == "voice":
+            if speech_manager is None or assistant_engine is None:
+                raise HTTPException(status_code=500, detail="Voice assistant is not initialized.")
+
+            transcript, err = speech_manager.listen()
+            if err or not transcript:
+                msg = "I didn't catch that. Please try again."
+                _speak_response(msg)
+                return {"ok": False, "action": "voice", "error": err or "No speech", "message": msg}
+
+            response_text, intent, *rest = assistant_engine.process(transcript)
+            if intent == "browser":
+                from app.routers.voice import pending_queue, tasks
+
+                task_id = str(uuid.uuid4())
+                tasks[task_id] = {
+                    "task_id": task_id,
+                    "command": transcript,
+                    "status": "pending",
+                    "result": None,
+                    "error": None,
+                }
+                pending_queue.append(task_id)
+                msg = f"Queued browser command: {transcript}"
+                _speak_response("Sending command to browser.")
+                return {"ok": True, "action": "voice", "intent": "browser", "transcription": transcript, "task_id": task_id, "message": msg}
+
+            _speak_response(response_text)
+            return {"ok": True, "action": "voice", "intent": intent, "transcription": transcript, "message": response_text}
+
+        # Visual button actions (currency, object, scene, ocr)
+        try:
+            pil_img = _capture_pil_from_glasses()
+        except Exception as e:
+            msg = "Camera is not reachable right now."
+            _speak_response(msg)
+            return {"ok": False, "action": action, "error": str(e), "message": msg}
+
+        if action == "currency":
+            from app.services.detectors import analyze_currency_frame, currency_model
+
+            message = ""
+            if currency_model is not None:
+                det = analyze_currency_frame(_pil_to_bgr(pil_img))
+                if det.classes:
+                    pretty = [CURRENCY_LABELS.get(c.strip().lower(), c) for c in det.classes]
+                    message = (
+                        f"You are holding a {pretty[0]} note."
+                        if len(pretty) == 1
+                        else "Detected currency: " + ", ".join(pretty)
+                    )
+
+            if not message and vision_module is not None:
+                vlm_desc, _ = vision_module.detect_currency(frame=pil_img)
+                if vlm_desc and not vlm_desc.startswith("Error occurred:"):
+                    message = vlm_desc
+
+            if not message:
+                message = "No currency notes or coins detected."
+
+            _speak_response(message)
+            return {"ok": True, "action": "currency", "message": message}
+
+        if action == "object":
+            from app.services.detectors import analyze_object_frame, object_model
+
+            message = ""
+            if object_model is not None:
+                det = analyze_object_frame(_pil_to_bgr(pil_img))
+                if det.classes:
+                    message = "Ahead of you: " + ", ".join(det.classes)
+
+            if not message and vision_module is not None:
+                vlm_desc, _ = vision_module.describe_scene(frame=pil_img)
+                if vlm_desc and not vlm_desc.startswith("Error occurred:"):
+                    message = vlm_desc
+
+            if not message:
+                message = "No clear objects detected in front of you."
+
+            _speak_response(message)
+            return {"ok": True, "action": "object", "message": message}
+
+        if action == "scene":
+            if vision_module is not None:
+                message, _ = vision_module.describe_scene(frame=pil_img)
+            else:
+                from app.services.detectors import analyze_object_frame, object_model
+
+                if object_model is not None:
+                    det = analyze_object_frame(_pil_to_bgr(pil_img))
+                    message = "Ahead of you: " + ", ".join(det.classes) if det.classes else "No clear objects detected."
+                else:
+                    message = "Scene vision is unavailable."
+            _speak_response(message)
+            return {"ok": True, "action": "scene", "message": message}
+
+        # action == "ocr"
+        if vision_module is not None:
+            message, _ = vision_module.read_text_ocr(frame=pil_img)
+        else:
+            from yolo_detector import YOLODetector
+
+            message = YOLODetector(object_model_path="", currency_model_path="").read_text(pil_img)
+        _speak_response(message)
+        return {"ok": True, "action": "ocr", "message": message}
+    finally:
+        _trigger_lock.release()
 
 
 @router.post("/notes")

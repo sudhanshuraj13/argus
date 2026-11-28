@@ -48,7 +48,24 @@ def check_backend_app() -> None:
         pending = client.get("/voice/pending")
         assert pending.status_code == 200 and pending.json()["ok"] is True
 
-    print("[PASS] Backend config, /health, /distance, and /voice/pending verified")
+        bad_trigger = client.post("/ai/trigger/invalid")
+        assert bad_trigger.status_code == 400
+
+    from unittest.mock import patch
+    from PIL import Image
+    import app.routers.ai_assistant as ai_router
+
+    dummy_img = Image.new("RGB", (64, 64), (100, 100, 100))
+    with TestClient(app) as client, patch.object(
+        ai_router, "_capture_pil_from_glasses", return_value=dummy_img
+    ):
+        obj_res = client.post("/ai/trigger/object")
+        assert obj_res.status_code == 200 and obj_res.json()["ok"] is True
+
+        curr_res = client.post("/ai/trigger/currency")
+        assert curr_res.status_code == 200 and curr_res.json()["ok"] is True
+
+    print("[PASS] Backend config, /health, /distance, /voice/pending, and /ai/trigger verified")
 
 
 def check_assistant_offline_fallback() -> None:

@@ -42,6 +42,8 @@
 
 #include "esp_http_server.h"
 #include <WiFi.h>
+#include <HTTPClient.h>
+#include <ESPmDNS.h>
 #include <HardwareSerial.h>
 
 // =====================================================================
@@ -89,6 +91,24 @@
 
 // Built-in LED for obstacle alert (GPIO 2)
 #define LED_PIN         2
+
+// =====================================================================
+// 2B. 3 MOMENTARY GLASSES BUTTONS -> RASPBERRY PI FEATURES ------------
+// =====================================================================
+// Raspberry Pi backend server (resolves raspberrypi.local via mDNS automatically;
+// set PI_FALLBACK_IP if your phone hotspot blocks mDNS multicast).
+#define PI_MDNS_HOST          "raspberrypi"
+#define PI_SERVER_PORT        8000
+#define PI_FALLBACK_IP        "10.136.50.100"
+
+// Update these 3 GPIO numbers to match the pins your Orange, Yellow, Green wires use!
+#define BUTTON_VOICE_PIN      13    // Button 1 -> Voice AI Assistant (/ai/trigger/voice)
+#define BUTTON_CURRENCY_PIN   12    // Button 2 -> Currency Scan      (/ai/trigger/currency)
+#define BUTTON_OBJECT_PIN     14    // Button 3 -> Object/Scene Scan  (/ai/trigger/object)
+#define BUTTON_DEBOUNCE_MS    60
+
+// Set true during wiring check to print ANY GPIO pin (12..33) pulled LOW in Serial Monitor
+#define BUTTON_PIN_SCAN_DEBUG true
 
 // =====================================================================
 // 3. LIDAR GLOBALS & PROTOCOL ----------------------------------------
@@ -481,6 +501,11 @@ bool initWiFi() {
 
   Serial.print("[wifi] connected, IP: ");
   Serial.println(WiFi.localIP());
+
+  if (MDNS.begin("argus-lidar")) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.println("[mdns] Active: http://argus-lidar.local");
+  }
   return true;
 }
 
@@ -514,6 +539,116 @@ void startLidarServer() {
     Serial.println("[server] started on port 80");
   } else {
     Serial.println("[server] FAILED to start");
+  }
+}
+
+// =====================================================================
+// 10B. 3-BUTTON HANDLER -> RASPBERRY PI TRIGGERS ----------------------
+// =====================================================================
+struct GlassButton {
+  int pin;
+  const char* label;
+  const char* endpoint;
+  bool lastReading;
+  bool stableState;
+  unsigned long lastChangeMs;
+};
+
+GlassButton glassButtons[3] = {
+  { BUTTON_VOICE_PIN,    "VOICE AI", "/ai/trigger/voice",    HIGH, HIGH, 0 },
+  { BUTTON_CURRENCY_PIN, "CURRENCY", "/ai/trigger/currency", HIGH, HIGH, 0 },
+  { BUTTON_OBJECT_PIN,   "OBJECT",   "/ai/trigger/object",   HIGH, HIGH, 0 },
+};
+
+#if BUTTON_PIN_SCAN_DEBUG
+const int scanPins[] = { 12, 13, 14, 15, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33 };
+const int scanPinCount = sizeof(scanPins) / sizeof(scanPins[0]);
+bool scanPrev[14];
+#endif
+
+String resolvePiBaseUrl() {
+  IPAddress piIp = MDNS.queryHost(PI_MDNS_HOST, 1500);
+  if (piIp != IPAddress(0, 0, 0, 0)) {
+    return "http://" + piIp.toString() + ":" + String(PI_SERVER_PORT);
+  }
+  return "http://" + String(PI_FALLBACK_IP) + ":" + String(PI_SERVER_PORT);
+}
+
+void triggerPiFeature(const char* label, const char* endpoint) {
+  Serial.printf("[BUTTON] %s pressed -> triggering %s\n", label, endpoint);
+
+  // Brief 45ms tactile click on the glasses buzzer/motor so user feels confirmation
+  if (AUDIO_ENABLED) {
+    digitalWrite(AUDIO_PIN, HIGH);
+    delay(45);
+    digitalWrite(AUDIO_PIN, LOW);
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[BUTTON] WiFi not connected — cannot notify Raspberry Pi");
+    return;
+  }
+
+  String url = resolvePiBaseUrl() + String(endpoint);
+  Serial.println("[BUTTON] POST " + url);
+
+  HTTPClient http;
+  http.begin(url);
+  http.setTimeout(15000);
+  int code = http.POST("");
+  if (code > 0) {
+    Serial.printf("[BUTTON] Pi HTTP %d: %s\n", code, http.getString().c_str());
+  } else {
+    Serial.printf("[BUTTON] HTTP failed: %s\n", http.errorToString(code).c_str());
+  }
+  http.end();
+}
+
+void setupButtons() {
+#if BUTTON_PIN_SCAN_DEBUG
+  for (int i = 0; i < scanPinCount; i++) {
+    pinMode(scanPins[i], INPUT_PULLUP);
+    scanPrev[i] = digitalRead(scanPins[i]);
+  }
+#endif
+  for (int i = 0; i < 3; i++) {
+    pinMode(glassButtons[i].pin, INPUT_PULLUP);
+    glassButtons[i].lastReading = digitalRead(glassButtons[i].pin);
+    glassButtons[i].stableState = glassButtons[i].lastReading;
+    Serial.printf("[BUTTON] '%s' ready on GPIO %d -> %s\n",
+                  glassButtons[i].label, glassButtons[i].pin, glassButtons[i].endpoint);
+  }
+}
+
+void checkButtons() {
+  unsigned long now = millis();
+
+#if BUTTON_PIN_SCAN_DEBUG
+  for (int i = 0; i < scanPinCount; i++) {
+    bool cur = digitalRead(scanPins[i]);
+    if (cur != scanPrev[i]) {
+      scanPrev[i] = cur;
+      if (cur == LOW) {
+        Serial.printf("[PIN-SCAN] Detected button press (LOW) on GPIO %d\n", scanPins[i]);
+      }
+    }
+  }
+#endif
+
+  for (int i = 0; i < 3; i++) {
+    bool reading = digitalRead(glassButtons[i].pin);
+    if (reading != glassButtons[i].lastReading) {
+      glassButtons[i].lastChangeMs = now;
+      glassButtons[i].lastReading = reading;
+    }
+    if ((now - glassButtons[i].lastChangeMs) >= BUTTON_DEBOUNCE_MS) {
+      if (reading != glassButtons[i].stableState) {
+        glassButtons[i].stableState = reading;
+        if (reading == LOW) {
+          triggerPiFeature(glassButtons[i].label, glassButtons[i].endpoint);
+        }
+      }
+    }
   }
 }
 
@@ -560,6 +695,9 @@ void setup() {
   // Start HTTP server
   startLidarServer();
 
+  // Initialize 3 momentary glasses buttons
+  setupButtons();
+
   Serial.println();
   Serial.print("Ready! Open: http://");
   Serial.println(WiFi.localIP());
@@ -570,7 +708,10 @@ void setup() {
 }
 
 void loop() {
-  // 1. Read LiDAR data (non-blocking UART)
+  // 1. Check 3 momentary glasses buttons
+  checkButtons();
+
+  // 2. Read LiDAR data (non-blocking UART)
   readLidar();
 
   // 2. Audio/Buzzer alert (proportional pulsing rate based on distance)
