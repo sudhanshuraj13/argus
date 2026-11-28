@@ -12,9 +12,10 @@ router = APIRouter()
 @router.post("/distance")
 async def distance(payload: DistancePayload):
     obstacle = payload.distance <= settings.obstacle_distance_cm
-    message = f"Distance {payload.distance:.2f} cm"
+    dist_cm = int(round(payload.distance))
+    message = f"Path is clear, about {dist_cm} centimeters ahead."
     if obstacle:
-        message += f". Obstacle detected under {settings.obstacle_distance_cm:.0f} cm"
+        message = f"Careful, there is an obstacle about {dist_cm} centimeters ahead of you."
         voice_engine.speak(message)
     return DistanceResponse(
         ok=True,

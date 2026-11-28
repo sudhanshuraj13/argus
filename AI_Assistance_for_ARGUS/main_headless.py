@@ -32,7 +32,7 @@ if sys.platform == "win32":
 import config
 
 from memory import MemoryManager
-from speech import SpeechManager, detect_wake_chunk, extract_wake_command, play_audio_bytes
+from speech import SpeechManager, extract_wake_command, listen_for_wake_command, play_audio_bytes
 from vision import VisionModule
 from assistant import AssistantEngine
 from yolo_detector import YOLODetector
@@ -367,55 +367,34 @@ def main():
     interaction_lock = threading.Lock()
 
     def _wake_word_loop():
-        import speech_recognition as sr
-
         if hasattr(speech, "warm_up_vosk_async"):
             speech.warm_up_vosk_async()
         if hasattr(speech, "warm_up_piper_async"):
             speech.warm_up_piper_async()
 
-        calibrated = False
         no_mic_logged = False
         while not stop_event.is_set():
             if interaction_lock.locked():
                 stop_event.wait(0.2)
                 continue
             try:
-                mic_idx = speech.get_laptop_mic_index()
-                mic_kwargs = {"device_index": mic_idx} if mic_idx is not None else {}
-                matched = False
-                command = ""
-
-                with sr.Microphone(**mic_kwargs) as source:
-                    no_mic_logged = False
-                    if not calibrated:
-                        speech.recognizer.adjust_for_ambient_noise(source, duration=0.5)
-                        speech.recognizer.energy_threshold = max(
-                            50, min(speech.recognizer.energy_threshold, 600)
-                        )
-                        calibrated = True
-
-                    while not stop_event.is_set() and not interaction_lock.locked():
-                        try:
-                            audio = speech.recognizer.listen(source, timeout=2.0, phrase_time_limit=6.0)
-                        except sr.WaitTimeoutError:
-                            continue
-
-                        matched, command = detect_wake_chunk(speech, audio)
-                        if matched:
-                            break
-
+                matched, command = listen_for_wake_command(
+                    speech,
+                    stop_event=stop_event,
+                    is_busy_fn=interaction_lock.locked,
+                )
+                no_mic_logged = False
                 if not matched:
                     continue
 
                 print(f"\n🎤 [WAKE WORD] Matched 'Hey ARGUS' (command={command!r})")
                 with interaction_lock:
                     if not command:
-                        speak(speech, "Yes?")
-                        time.sleep(0.25)
+                        speak(speech, "Yes, I'm listening.")
+                        time.sleep(0.2)
                         follow_up, err = speech.listen()
                         if err or not follow_up:
-                            speak(speech, "I didn't catch that.")
+                            speak(speech, "Sorry, I didn't catch that. Just say Hey Argus whenever you're ready.")
                             continue
                         sub_matched, sub_cmd = extract_wake_command(follow_up)
                         command = sub_cmd if (sub_matched and sub_cmd) else follow_up
@@ -429,7 +408,6 @@ def main():
                 if not no_mic_logged:
                     print(f"  ⚠️  [WAKE WORD] Microphone unavailable ({exc}) — waiting...")
                     no_mic_logged = True
-                calibrated = False
                 stop_event.wait(5.0)
             except Exception as exc:
                 print(f"  ⚠️  [WAKE WORD] Listener notice: {exc}")

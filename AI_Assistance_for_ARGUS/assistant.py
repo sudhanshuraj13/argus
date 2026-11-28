@@ -394,7 +394,7 @@ class AssistantEngine:
         clients = [c for c in (self.client, self.fallback_client) if c is not None]
         for client in clients:
             try:
-                response = client.invoke(messages, max_tokens=120, temperature=0.5)
+                response = client.invoke(messages, max_tokens=180, temperature=0.5)
                 raw = str(response.content or "")
                 answer = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
                 if answer:
@@ -402,7 +402,7 @@ class AssistantEngine:
             except Exception as e:
                 print(f"[AssistantEngine] API text generation failed ({getattr(client, 'model_name', 'llm')}): {e}")
 
-        return "I am having trouble reaching the cloud AI right now. Vision, currency, OCR, notes, time, and date still work offline."
+        return "I'm having a little trouble reaching the online assistant right now, but I can still check what's around you, read text, count currency, keep notes, and tell the time."
 
     # ── Intent Handlers ──────────────────────────────────
 
@@ -427,13 +427,13 @@ class AssistantEngine:
                     pil_image = self.vision._capture_pil()
                 if pil_image and self.local_detector and self.local_detector.object_model:
                     fallback_desc = self.local_detector.detect_objects(pil_image)
-                    response = f"Offline visual guidance: {fallback_desc}"
+                    response = fallback_desc
                     self.memory.add_interaction(query, response)
                     return response, "scene", pil_image
             except Exception as fe:
                 print(f"[AssistantEngine] Offline scene fallback failed: {fe}")
 
-            response = "I couldn't analyze the scene right now. Please check your camera and internet connection."
+            response = "I can't see through the glasses camera right now. Please check that the camera is on and connected, and try again."
             self.memory.add_interaction(query, response)
             return response, "scene", pil_image
 
@@ -466,13 +466,13 @@ class AssistantEngine:
                     pil_image = self.vision._capture_pil()
                 if pil_image and self.local_detector and self.local_detector.currency_model:
                     fallback_desc = self.local_detector.detect_currency(pil_image)
-                    response = f"Offline currency scan: {fallback_desc}"
+                    response = fallback_desc
                     self.memory.add_interaction(query, response)
                     return response, "currency", pil_image
             except Exception as fe:
                 print(f"[AssistantEngine] Offline currency fallback failed: {fe}")
 
-            response = "I couldn't detect the currency. Please ensure the note is clearly visible in front of the camera and try again."
+            response = "I couldn't make out the currency note clearly. Try holding it slightly flatter in front of the glasses and ask me again."
             self.memory.add_interaction(query, response)
             return response, "currency", pil_image
 
@@ -501,14 +501,15 @@ class AssistantEngine:
                         fallback_desc
                         and "No clear text found" not in fallback_desc
                         and "No text detected" not in fallback_desc
+                        and "couldn't spot clear text" not in fallback_desc.lower()
                     ):
-                        response = f"Offline text scan: {fallback_desc}"
+                        response = fallback_desc
                         self.memory.add_interaction(query, response)
                         return response, "ocr", pil_image
             except Exception as fe:
                 print(f"[AssistantEngine] Offline OCR fallback failed: {fe}")
 
-            response = "I couldn't read the text from the image. Please hold the document steady and try again."
+            response = "I couldn't read the text clearly. Try holding the page a little steadier in front of the glasses."
             self.memory.add_interaction(query, response)
             return response, "ocr", pil_image
 
@@ -533,13 +534,13 @@ class AssistantEngine:
                     pil_image = self.vision._capture_pil()
                 if pil_image and self.local_detector and self.local_detector.object_model:
                     fallback_desc = self.local_detector.detect_objects(pil_image)
-                    response = f"Offline spatial detection: {fallback_desc}"
+                    response = fallback_desc
                     self.memory.add_interaction(query, response)
                     return response, "object", pil_image
             except Exception as fe:
                 print(f"[AssistantEngine] Offline object fallback failed: {fe}")
 
-            response = "I couldn't identify the objects around you. Please try again."
+            response = "I couldn't see what's around you clearly right now. Please try again in a moment."
             self.memory.add_interaction(query, response)
             return response, "object", pil_image
 
@@ -582,16 +583,16 @@ class AssistantEngine:
         if is_read_query:
             saved_notes = self.memory.get_notes()
             if not saved_notes:
-                response = "You don't have any saved notes."
+                response = "You don't have any saved notes yet."
             elif len(saved_notes) == 1:
-                response = f"You have 1 saved note: {saved_notes[0]['text']}."
+                response = f"You have one saved note: {saved_notes[0]['text']}."
             else:
                 notes_formatted = ", ".join(f"{i+1}. {n['text']}" for i, n in enumerate(saved_notes))
-                response = f"You have {len(saved_notes)} notes: {notes_formatted}"
+                response = f"Here are your {len(saved_notes)} saved notes: {notes_formatted}"
         else:
             note_content = self._extract_note_content(query)
             self.memory.add_note(note_content)
-            response = f"Got it, I've saved: {note_content}"
+            response = f"Got it, I've saved that note for you: {note_content}."
 
         self.memory.add_interaction(query, response)
         return response, "note", None
@@ -599,14 +600,14 @@ class AssistantEngine:
     def _handle_time(self, _query: str) -> Tuple[str, str, None]:
         """Handle time queries."""
         now = datetime.now()
-        response = f"The current time is {now.strftime('%I:%M %p')}."
+        response = f"It's {now.strftime('%I:%M %p').lstrip('0')} right now."
         self.memory.add_interaction("What time is it?", response)
         return response, "time", None
 
     def _handle_date(self, _query: str) -> Tuple[str, str, None]:
         """Handle date queries."""
         now = datetime.now()
-        response = f"Today is {now.strftime('%A, %B %d, %Y')}."
+        response = f"Today is {now.strftime('%A, %B')} {now.day}, {now.year}."
         self.memory.add_interaction("What's the date?", response)
         return response, "date", None
 

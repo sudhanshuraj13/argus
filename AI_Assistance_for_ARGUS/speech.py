@@ -35,31 +35,40 @@ from config import (
 )
 
 # Matches "hey argus" plus common Whisper/Vosk phonetic variants
+_WAKE_EXACT = r"(?:argus|agus|argo|arghus|arkus|argos|arcus|argas|aargus|orgus)"
 _WAKE_WORDS = (
-    r"(?:argus|agus|argo|arghus|august|arkus|argos|arcus|argas|aargus|orgus|"
-    r"argues|argue|are\s+gus|our\s+gus|our\s+guess|are\s+guess|i\s+guess|a\s+guess|are\s+gas|or\s+gus)"
+    rf"(?:{_WAKE_EXACT}|august|argues|argue|are\s+gus|our\s+gus|"
+    r"our\s+guess|are\s+guess|i\s+guess|a\s+guess|are\s+gas|or\s+gus)"
 )
 _WAKE_PATTERN = re.compile(
     rf"^\s*(?:hey|hi|he|ok|okay|yo|hello|a)\s*[,.!?;:\-]?\s*{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
+    re.IGNORECASE,
+)
+_BARE_WAKE_PATTERN = re.compile(
+    rf"^\s*{_WAKE_EXACT}\b[,.!?;:\-\s]*(.*)$",
     re.IGNORECASE,
 )
 
 
 def extract_wake_command(transcript: str) -> Tuple[bool, str]:
     """
-    Check whether transcript starts with the 'Hey ARGUS' wake phrase.
+    Check whether transcript starts with (or contains) 'Hey ARGUS' / bare 'ARGUS'.
     Returns (matched, remaining_command).
     """
     if not transcript:
         return False, ""
     clean = transcript.strip()
-    match = _WAKE_PATTERN.match(clean)
+    match = _WAKE_PATTERN.match(clean) or _BARE_WAKE_PATTERN.match(clean)
     if match:
         return True, match.group(1).strip()
 
-    # Also allow wake phrase appearing slightly after leading filler noise
+    # Also allow wake phrase appearing after leading noise/words
     inline = re.search(
         rf"\b(?:hey|hi|he|ok|okay)\s+{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
+        clean,
+        re.IGNORECASE,
+    ) or re.search(
+        rf"\b{_WAKE_EXACT}\b[,.!?;:\-\s]*(.*)$",
         clean,
         re.IGNORECASE,
     )
@@ -109,6 +118,130 @@ def detect_wake_chunk(speech_mgr, audio, engine_mode: str = WAKE_WORD_ENGINE) ->
         return extract_wake_command(g_text)
     except Exception:
         return False, ""
+
+
+def _open_mic_stream(mic_idx: Optional[int]):
+    """Open sr.Microphone preferring 16kHz native rate, falling back to device default."""
+    mic_kwargs = {"device_index": mic_idx} if mic_idx is not None else {}
+    try:
+        return sr.Microphone(sample_rate=16000, **mic_kwargs)
+    except Exception:
+        return sr.Microphone(**mic_kwargs)
+
+
+def listen_for_wake_command(
+    speech_mgr,
+    stop_event: threading.Event,
+    is_busy_fn,
+    engine_mode: str = WAKE_WORD_ENGINE,
+    detect_fn=None,
+) -> Tuple[bool, str]:
+    """
+    Listen continuously for 'Hey ARGUS' using streaming Vosk PCM when ready
+    (zero energy-threshold clipping and zero cloud API tokens), or SpeechRecognition fallback.
+    """
+    mode = (engine_mode or "vosk").lower().strip()
+    mic_idx = speech_mgr.get_laptop_mic_index()
+    vosk_model = speech_mgr._get_vosk_model(allow_download=False) if mode != "cloud" else None
+    if vosk_model is None and mode != "cloud" and hasattr(speech_mgr, "warm_up_vosk_async"):
+        speech_mgr.warm_up_vosk_async()
+
+    # Path A: Continuous raw-PCM streaming through Vosk KaldiRecognizer (never clips wake word)
+    if vosk_model is not None and mode != "cloud":
+        from vosk import KaldiRecognizer  # type: ignore
+
+        rec = KaldiRecognizer(vosk_model, 16000)
+        with _open_mic_stream(mic_idx) as source:
+            chunk_frames = max(1024, int(source.SAMPLE_RATE * 0.2))
+            need_convert = (source.SAMPLE_RATE != 16000) or (source.SAMPLE_WIDTH != 2)
+            pcm_chunks = []
+            wake_seen_at = 0.0
+            last_partial = ""
+            last_partial_change = 0.0
+
+            while not stop_event.is_set() and not is_busy_fn():
+                raw = source.stream.read(chunk_frames)
+                if not raw:
+                    continue
+                pcm16 = (
+                    sr.AudioData(raw, source.SAMPLE_RATE, source.SAMPLE_WIDTH).get_raw_data(
+                        convert_rate=16000, convert_width=2
+                    )
+                    if need_convert
+                    else raw
+                )
+                pcm_chunks.append(pcm16)
+                if len(pcm_chunks) > 30:
+                    pcm_chunks.pop(0)
+
+                done = rec.AcceptWaveform(pcm16)
+                now = time.monotonic()
+
+                if wake_seen_at:
+                    partial = str(json.loads(rec.PartialResult() or "{}").get("partial", "")).strip()
+                    if partial and partial != last_partial:
+                        last_partial = partial
+                        last_partial_change = now
+                    if done or (now - last_partial_change) >= 0.75 or (now - wake_seen_at) >= 3.5:
+                        final_text = str(json.loads(rec.FinalResult() or "{}").get("text", "")).strip() or last_partial
+                        if final_text:
+                            print(f"[WAKE WORD] Vosk heard: {final_text!r}")
+                        matched, cmd = extract_wake_command(final_text)
+                        if matched:
+                            if cmd and len(cmd.split()) >= 2 and mode != "local" and getattr(speech_mgr, "groq_client", None):
+                                groq_text = speech_mgr._transcribe_groq(
+                                    sr.AudioData(b"".join(pcm_chunks), 16000, 2)
+                                )
+                                if groq_text:
+                                    gm, gc = extract_wake_command(groq_text)
+                                    if gm and gc:
+                                        return True, gc
+                            return True, cmd
+                        wake_seen_at = 0.0
+                        last_partial = ""
+                        pcm_chunks.clear()
+                    continue
+
+                if done:
+                    text = str(json.loads(rec.Result() or "{}").get("text", "")).strip()
+                    pcm_chunks.clear()
+                    if text:
+                        print(f"[WAKE WORD] Vosk heard: {text!r}")
+                        matched, cmd = extract_wake_command(text)
+                        if matched:
+                            return True, cmd
+                else:
+                    partial = str(json.loads(rec.PartialResult() or "{}").get("partial", "")).strip()
+                    if partial and partial != last_partial:
+                        last_partial = partial
+                        if extract_wake_command(partial)[0]:
+                            wake_seen_at = now
+                            last_partial_change = now
+
+                # Check periodically if Vosk shouldn't hog stream after long idle
+        return False, ""
+
+    # Path B: Bounded SpeechRecognition fallback while Vosk downloads or in cloud mode
+    checker = detect_fn or (lambda mgr, aud: detect_wake_chunk(mgr, aud, engine_mode=mode))
+    mic_kwargs = {"device_index": mic_idx} if mic_idx is not None else {}
+    with sr.Microphone(**mic_kwargs) as source:
+        speech_mgr.recognizer.dynamic_energy_threshold = False
+        speech_mgr.recognizer.non_speaking_duration = 0.8
+        speech_mgr.recognizer.adjust_for_ambient_noise(source, duration=0.35)
+        speech_mgr.recognizer.energy_threshold = max(60, min(speech_mgr.recognizer.energy_threshold, 400))
+
+        while not stop_event.is_set() and not is_busy_fn():
+            try:
+                audio = speech_mgr.recognizer.listen(source, timeout=2.0, phrase_time_limit=5.0)
+            except sr.WaitTimeoutError:
+                continue
+            matched, command = checker(speech_mgr, audio)
+            if matched:
+                return True, command
+            if mode != "cloud" and speech_mgr._get_vosk_model(allow_download=False) is not None:
+                # Upgrade seamlessly to streaming Vosk as soon as background download finishes
+                return False, ""
+    return False, ""
 
 
 def _piper_voice_urls(voice_id: str) -> Tuple[str, str]:
@@ -223,13 +356,11 @@ class SpeechManager:
         self.phrase_time_limit = phrase_time_limit
         self.recognizer = sr.Recognizer()
 
-        # Audio sensitivity & dynamic noise tuning
+        # Audio sensitivity & noise tuning (disable upward drift so Bluetooth mics stay responsive)
         self.recognizer.energy_threshold = ENERGY_THRESHOLD
-        self.recognizer.dynamic_energy_threshold = True
-        self.recognizer.dynamic_energy_adjustment_damping = 0.15
-        self.recognizer.dynamic_energy_ratio = 1.5
-        self.recognizer.pause_threshold = 0.8          # Natural pause before concluding speech
-        self.recognizer.non_speaking_duration = 0.5
+        self.recognizer.dynamic_energy_threshold = False
+        self.recognizer.pause_threshold = 0.85
+        self.recognizer.non_speaking_duration = 0.8
 
         # Initialize ultra-fast Groq Whisper client if key available (ponytail: reuse OpenAI client)
         self.groq_client = None
@@ -454,11 +585,10 @@ class SpeechManager:
             mic_kwargs = {"device_index": mic_idx} if mic_idx is not None else {}
 
             with sr.Microphone(**mic_kwargs) as source:
-                # Dynamic ambient noise calibration (0.5s) to adapt to room noise level
-                self.recognizer.adjust_for_ambient_noise(source, duration=0.5)
-                # Ensure threshold never drops to zero while allowing full dynamic range for noisy environments
-                if self.recognizer.energy_threshold < 50:
-                    self.recognizer.energy_threshold = 50
+                # Calibrate briefly and clamp threshold so noise spikes cannot deafen follow-up speech
+                self.recognizer.dynamic_energy_threshold = False
+                self.recognizer.adjust_for_ambient_noise(source, duration=0.35)
+                self.recognizer.energy_threshold = max(60, min(self.recognizer.energy_threshold, 450))
 
                 audio = self.recognizer.listen(
                     source,

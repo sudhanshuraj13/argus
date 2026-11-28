@@ -451,8 +451,8 @@ class VisionModule:
                         ],
                     }
                 ],
-                max_tokens=80,
-                temperature=0.3,
+                max_tokens=150,
+                temperature=0.35,
             )
             t_api = time.time() - t0
             print(f"    [Vision] Vision API ({self.model_name}) took {t_api:.2f}s")
@@ -472,13 +472,13 @@ class VisionModule:
     ) -> Tuple[str, Optional[Image.Image]]:
         """
         Answer a specific visual question about the scene.
-        Augments the user's question with accessibility context.
+        Augments the user's question with warm human-companion accessibility context.
         """
         augmented_prompt = (
-            f"You are an AI assistant in smart glasses for a visually impaired person. "
-            f"The user asked: \"{question}\"\n\n"
-            f"Look at this image and answer their question. Be concise, spatial, "
-            f"and immediately helpful. Mention positions (left, right, ahead) when relevant."
+            f"You are ARGUS, a warm, observant human companion speaking directly to a blind user wearing smart glasses. "
+            f"They asked: \"{question}\"\n\n"
+            f"Look closely at what's in front of them and answer naturally and kindly like a friend beside them. "
+            f"Give clear left, right, or straight-ahead directions and mention any hazards first in 2 concise spoken sentences."
         )
         return self.describe_scene(frame=frame, custom_prompt=augmented_prompt)
 

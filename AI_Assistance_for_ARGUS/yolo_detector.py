@@ -114,20 +114,20 @@ class YOLODetector:
                 else:
                     ahead_objects.append(label)
 
-            # Build accessible spoken sentence
+            # Build warm, natural spoken guidance for a blind user
             parts = []
             if ahead_objects:
                 unique_ahead = list(dict.fromkeys(ahead_objects))
-                parts.append(f"Directly ahead: {', '.join(unique_ahead)}")
+                parts.append(f"Straight ahead of you, I see {', '.join(unique_ahead)}")
             if left_objects:
                 unique_left = list(dict.fromkeys(left_objects))
-                parts.append(f"To your left: {', '.join(unique_left)}")
+                parts.append(f"To your left, there is {', '.join(unique_left)}")
             if right_objects:
                 unique_right = list(dict.fromkeys(right_objects))
-                parts.append(f"To your right: {', '.join(unique_right)}")
+                parts.append(f"To your right, there is {', '.join(unique_right)}")
 
             if not parts:
-                return "No distinct objects identified in your immediate path."
+                return "Your path ahead looks clear right now."
 
             return ". ".join(parts) + "."
 
@@ -182,12 +182,12 @@ class YOLODetector:
             print(f"  🔍 [YOLO Currency Diagnostics] Detected {len(boxes)} items: {diag_str}")
 
             if not detected_items:
-                return "No clear currency notes or coins recognized."
+                return "I couldn't make out a currency note clearly. Try holding it slightly closer."
 
             unique_notes = [d[0] for d in detected_items]
             if len(unique_notes) == 1:
-                return f"You are holding a {unique_notes[0]} note."
-            return f"Detected currency: {', '.join(unique_notes)}."
+                return f"You're holding a {unique_notes[0]} note."
+            return f"I can see these notes: {', '.join(unique_notes)}."
 
         except Exception as e:
             print(f"[YOLODetector] Currency detection error: {e}")
@@ -205,8 +205,8 @@ class YOLODetector:
             text = pytesseract.image_to_string(pil_image).strip()
             clean_text = " ".join(text.split())
             if len(clean_text) >= 2:
-                return f"Text reads: {clean_text}"
+                return f"Here is what it says: {clean_text}"
         except Exception as e:
             print(f"[YOLODetector] Tesseract OCR error: {e}")
 
-        return "No clear text found in view."
+        return "I couldn't spot clear text there. Could you hold it a bit closer and steadier?"

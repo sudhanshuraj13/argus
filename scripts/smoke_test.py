@@ -140,6 +140,13 @@ def check_wake_word_and_vision_config() -> None:
     matched7, cmd7 = extract_wake_command("hey our guess describe scene")
     assert matched7 and cmd7 == "describe scene", (matched7, cmd7)
 
+    matched8, cmd8 = extract_wake_command("argus what time is it")
+    assert matched8 and cmd8 == "what time is it", (matched8, cmd8)
+
+    matched9, _ = extract_wake_command("in august the weather is warm")
+    assert not matched9
+    assert callable(ai_speech.listen_for_wake_command)
+
     # Verify zero Groq Whisper API calls happen when local Vosk rejects background speech
     fake_speech = MagicMock()
     fake_speech._vosk_model = object()

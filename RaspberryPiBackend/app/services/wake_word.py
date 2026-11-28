@@ -13,7 +13,7 @@ AI_ASSISTANCE_DIR = Path(__file__).resolve().parents[3] / "AI_Assistance_for_ARG
 if str(AI_ASSISTANCE_DIR) not in sys.path:
     sys.path.insert(0, str(AI_ASSISTANCE_DIR))
 
-from speech import detect_wake_chunk, extract_wake_command  # noqa: E402,F401
+from speech import detect_wake_chunk, extract_wake_command, listen_for_wake_command  # noqa: E402,F401
 
 
 def process_voice_command(command: str) -> dict:
@@ -74,7 +74,6 @@ class WakeWordService:
         return detect_wake_chunk(speech_mgr, audio, engine_mode=settings.wake_word_engine)
 
     def _listen_loop(self) -> None:
-        import speech_recognition as sr
         from app.routers import ai_assistant
 
         ai_assistant.init_ai_assistant()
@@ -90,44 +89,21 @@ class WakeWordService:
             speech_mgr.warm_up_piper_async()
 
         no_mic_logged = False
-        calibrated = False
 
         while not self._stop_event.is_set():
             if ai_assistant._trigger_lock.locked():
                 self._stop_event.wait(0.2)
                 continue
             try:
-                mic_idx = speech_mgr.get_laptop_mic_index()
-                mic_kwargs = {"device_index": mic_idx} if mic_idx is not None else {}
-                command = ""
-                matched = False
-
-                # Keep PipeWire/Bluetooth mic stream open across silent intervals to avoid SCO reconnect glitches
-                with sr.Microphone(**mic_kwargs) as source:
-                    if no_mic_logged:
-                        print("[WAKE WORD] Microphone connected — resuming 'Hey ARGUS' listener.")
-                        no_mic_logged = False
-
-                    if not calibrated:
-                        speech_mgr.recognizer.adjust_for_ambient_noise(source, duration=0.5)
-                        speech_mgr.recognizer.energy_threshold = max(
-                            50, min(speech_mgr.recognizer.energy_threshold, 600)
-                        )
-                        calibrated = True
-
-                    while not self._stop_event.is_set() and not ai_assistant._trigger_lock.locked():
-                        try:
-                            audio = speech_mgr.recognizer.listen(
-                                source,
-                                timeout=2.0,
-                                phrase_time_limit=6.0,
-                            )
-                        except sr.WaitTimeoutError:
-                            continue
-
-                        matched, command = self._transcribe_wake_chunk(speech_mgr, audio)
-                        if matched:
-                            break
+                matched, command = listen_for_wake_command(
+                    speech_mgr,
+                    stop_event=self._stop_event,
+                    is_busy_fn=ai_assistant._trigger_lock.locked,
+                    engine_mode=settings.wake_word_engine,
+                )
+                if no_mic_logged:
+                    print("[WAKE WORD] Microphone connected — resuming 'Hey ARGUS' listener.")
+                    no_mic_logged = False
 
                 if not matched:
                     continue
@@ -135,11 +111,11 @@ class WakeWordService:
                 print(f"[WAKE WORD] Wake phrase matched (command={command!r})")
                 with ai_assistant._trigger_lock:
                     if not command:
-                        ai_assistant._speak_response("Yes?")
-                        time.sleep(0.25)
+                        ai_assistant._speak_response("Yes, I'm listening.")
+                        time.sleep(0.2)
                         follow_up, err = speech_mgr.listen()
                         if err or not follow_up:
-                            ai_assistant._speak_response("I didn't catch that.")
+                            ai_assistant._speak_response("Sorry, I didn't catch that. Just say Hey Argus whenever you're ready.")
                             continue
                         sub_matched, sub_cmd = extract_wake_command(follow_up)
                         command = sub_cmd if (sub_matched and sub_cmd) else follow_up
@@ -155,7 +131,6 @@ class WakeWordService:
                 if not no_mic_logged:
                     print(f"[WAKE WORD] No usable microphone detected ({exc}) — waiting for input device...")
                     no_mic_logged = True
-                calibrated = False
                 self._stop_event.wait(8.0)
             except Exception as exc:
                 print(f"[WAKE WORD] Listener error: {exc}")

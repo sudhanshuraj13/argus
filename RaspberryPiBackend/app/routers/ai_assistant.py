@@ -196,7 +196,7 @@ def trigger_glasses_button(action: str):
 
             transcript, err = speech_manager.listen()
             if err or not transcript:
-                msg = "I didn't catch that. Please try again."
+                msg = "Sorry, I didn't quite catch that. Try pressing again whenever you're ready."
                 _speak_response(msg)
                 return {"ok": False, "action": "voice", "error": err or "No speech", "message": msg}
 
@@ -214,7 +214,7 @@ def trigger_glasses_button(action: str):
                 }
                 pending_queue.append(task_id)
                 msg = f"Queued browser command: {transcript}"
-                _speak_response("Sending command to browser.")
+                _speak_response("Sure, I'm handling that in the browser for you now.")
                 return {"ok": True, "action": "voice", "intent": "browser", "transcription": transcript, "task_id": task_id, "message": msg}
 
             _speak_response(response_text)
@@ -224,7 +224,7 @@ def trigger_glasses_button(action: str):
         try:
             pil_img = _capture_pil_from_glasses()
         except Exception as e:
-            msg = "Camera is not reachable right now."
+            msg = "I can't reach your glasses camera right now. Please make sure it's turned on and connected."
             _speak_response(msg)
             return {"ok": False, "action": action, "error": str(e), "message": msg}
 
@@ -237,9 +237,9 @@ def trigger_glasses_button(action: str):
                 if det.classes:
                     pretty = [CURRENCY_LABELS.get(c.strip().lower(), c) for c in det.classes]
                     message = (
-                        f"You are holding a {pretty[0]} note."
+                        f"You're holding a {pretty[0]} note."
                         if len(pretty) == 1
-                        else "Detected currency: " + ", ".join(pretty)
+                        else "I can see these notes: " + ", ".join(pretty) + "."
                     )
 
             if not message and vision_module is not None:
@@ -248,7 +248,7 @@ def trigger_glasses_button(action: str):
                     message = vlm_desc
 
             if not message:
-                message = "No currency notes or coins detected."
+                message = "I couldn't make out a currency note clearly yet. Try holding it slightly flatter in front of the glasses."
 
             _speak_response(message)
             return {"ok": True, "action": "currency", "message": message}
@@ -260,7 +260,7 @@ def trigger_glasses_button(action: str):
             if object_model is not None:
                 det = analyze_object_frame(_pil_to_bgr(pil_img))
                 if det.classes:
-                    message = "Ahead of you: " + ", ".join(det.classes)
+                    message = "Right in front of you, I can see " + ", ".join(det.classes) + "."
 
             if not message and vision_module is not None:
                 vlm_desc, _ = vision_module.describe_scene(frame=pil_img)
@@ -268,7 +268,7 @@ def trigger_glasses_button(action: str):
                     message = vlm_desc
 
             if not message:
-                message = "No clear objects detected in front of you."
+                message = "Your immediate path looks clear right now."
 
             _speak_response(message)
             return {"ok": True, "action": "object", "message": message}
@@ -281,9 +281,9 @@ def trigger_glasses_button(action: str):
 
                 if object_model is not None:
                     det = analyze_object_frame(_pil_to_bgr(pil_img))
-                    message = "Ahead of you: " + ", ".join(det.classes) if det.classes else "No clear objects detected."
+                    message = "Straight ahead of you, I see " + ", ".join(det.classes) + "." if det.classes else "Your path ahead looks clear right now."
                 else:
-                    message = "Scene vision is unavailable."
+                    message = "I'm sorry, scene vision isn't ready right now."
             _speak_response(message)
             return {"ok": True, "action": "scene", "message": message}
 
