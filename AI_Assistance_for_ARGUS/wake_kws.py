@@ -321,15 +321,16 @@ class SherpaWakeDetector:
             padded[: total - idx] = samples_f32[idx:]
             self.vad.accept_waveform(padded)
 
-    def process_pcm16(self, pcm_bytes: bytes) -> str | None:
-        """Feed 16kHz mono PCM16 bytes through local KWS + Silero VAD.
+    def process_pcm16(self, pcm_bytes: bytes, run_vad: bool = True) -> str | None:
+        """Feed 16kHz mono PCM16 bytes through local KWS (and optionally Silero VAD).
 
         Returns the matched wake tag (e.g. '@HEY_ARGUS') or None.
         """
         if not pcm_bytes:
             return None
         samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        self._feed_vad(samples)
+        if run_vad:
+            self._feed_vad(samples)
 
         self._kws_stream.accept_waveform(self.sample_rate, samples)
         detected: str | None = None

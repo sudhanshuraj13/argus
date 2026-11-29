@@ -19,6 +19,7 @@ import time
 import wave
 from typing import Any, Callable, Sequence
 
+import numpy as np
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -62,12 +63,12 @@ from wake_kws import SherpaWakeDetector, _download_file, generate_chime_wav  # n
 
 
 ARGUS_BLIND_SYSTEM_PROMPT = (
-    "You are ARGUS, a warm, calm, trustworthy human companion built into smart glasses for a blind user. "
-    "Respond like a caring friend walking beside them: lead with any immediate safety hazard or obstacle first, "
-    "always give plain directions like 'to your left', 'on your right', or 'straight ahead', and answer every "
-    "question concisely in 1 to 3 natural spoken sentences. Never use markdown, bullet points, numbered lists, "
-    "emojis, or robotic phrasing. When visual information, currency, text reading, obstacle distance, or Chrome "
-    "assistant actions are needed, use your tools instead of guessing."
+    f"You are ARGUS, a warm, calm, human-like companion built into smart glasses for {ai_config.ARGUS_USER_NAME}, "
+    "who is blind. Speak like a trusted friend and Jarvis-style assistant walking beside them: use natural contractions, "
+    "lead with any immediate safety hazard or obstacle first, give plain directions like 'to your left', 'on your right', "
+    "or 'straight ahead', and answer concisely in 1 to 3 natural spoken sentences. Never use markdown, bullet points, "
+    "numbered lists, emojis, or robotic phrasing. When visual information, currency, text reading, obstacle distance, or "
+    "Chrome assistant actions are needed, use your tools instead of guessing."
 )
 
 
@@ -75,6 +76,72 @@ def _wav_to_pcm16(wav_bytes: bytes) -> tuple[bytes, int, int]:
     """Extract raw PCM16 frames, sample rate, and channel count from a WAV buffer."""
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
         return wf.readframes(wf.getnframes()), wf.getframerate(), wf.getnchannels()
+
+
+def _resample_pcm16(pcm_bytes: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Resample mono PCM16 bytes linearly from src_rate to dst_rate."""
+    if src_rate == dst_rate or not pcm_bytes:
+        return pcm_bytes
+    src = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
+    if src.size == 0:
+        return pcm_bytes
+    dst_len = max(1, int(round(src.size * (dst_rate / float(src_rate)))))
+    x_old = np.linspace(0.0, 1.0, num=src.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
+    resampled = np.interp(x_new, x_old, src)
+    return np.clip(resampled, -32768.0, 32767.0).astype(np.int16).tobytes()
+
+
+def build_wake_greeting_phrases(user_name: str | None = None) -> list[str]:
+    """Return natural Jarvis / Hey Google style personalized wake acknowledgments."""
+    name = (user_name or ai_config.ARGUS_USER_NAME or "there").strip()
+    return [
+        f"Hey {name}, how may I help you?",
+        f"Yes {name}, I'm listening.",
+        f"Hey {name}, what can I do for you?",
+        f"Right here, {name}. What's up?",
+    ]
+
+
+def synthesize_wake_greetings(
+    user_name: str | None = None,
+    piper_dir: pathlib.Path | None = None,
+    voice_name: str | None = None,
+    target_sample_rate: int = 24000,
+) -> list[tuple[bytes, int, int, float]]:
+    """Pre-synthesize personalized wake replies in RAM for zero-latency playback."""
+    resolved_dir = piper_dir or pathlib.Path(ai_config.PIPER_MODEL_DIR)
+    resolved_voice = voice_name or ai_config.PIPER_VOICE_MODEL
+    onnx_path = resolved_dir / f"{resolved_voice}.onnx"
+    if not onnx_path.exists():
+        return []
+
+    try:
+        from piper import PiperVoice
+    except ImportError:
+        return []
+
+    try:
+        voice = PiperVoice.load(str(onnx_path))
+    except Exception as exc:
+        print(f"[WAKE GREETING] Could not load PiperVoice for pre-cache: {exc}")
+        return []
+
+    cached: list[tuple[bytes, int, int, float]] = []
+    for phrase in build_wake_greeting_phrases(user_name):
+        try:
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                voice.synthesize_wav(phrase, wf)
+            pcm, sr, ch = _wav_to_pcm16(buf.getvalue())
+            if sr != target_sample_rate:
+                pcm = _resample_pcm16(pcm, sr, target_sample_rate)
+                sr = target_sample_rate
+            duration_secs = len(pcm) / float(max(1, sr * ch * 2))
+            cached.append((pcm, sr, ch, duration_secs))
+        except Exception as exc:
+            print(f"[WAKE GREETING] Failed to synthesize '{phrase}': {exc}")
+    return cached
 
 
 class WakeGateProcessor(FrameProcessor):
@@ -86,8 +153,10 @@ class WakeGateProcessor(FrameProcessor):
         wake_window_secs: float = 10.0,
         follow_up_secs: float = 6.0,
         echo_cooldown_secs: float = 0.30,
+        bot_speaking_timeout_secs: float = 12.0,
         play_chime: bool = True,
         out_sample_rate: int = 24000,
+        wake_greetings: Sequence[tuple[bytes, int, int, float]] | None = None,
         clock: Callable[[], float] | None = None,
         on_wake: Callable[[str], None] | None = None,
     ) -> None:
@@ -96,14 +165,18 @@ class WakeGateProcessor(FrameProcessor):
         self._wake_window_secs = wake_window_secs
         self._follow_up_secs = follow_up_secs
         self._echo_cooldown_secs = echo_cooldown_secs
+        self._bot_speaking_timeout_secs = bot_speaking_timeout_secs
         self._play_chime = play_chime
         self._out_sample_rate = out_sample_rate
+        self._wake_greetings = list(wake_greetings) if wake_greetings else []
+        self._greeting_cursor = 0
         self._clock = clock or time.monotonic
         self._on_wake = on_wake
 
         self._awake = False
         self._awake_until = 0.0
         self._bot_speaking = False
+        self._bot_speaking_since = 0.0
         self._echo_cooldown_until = 0.0
 
     @property
@@ -111,12 +184,31 @@ class WakeGateProcessor(FrameProcessor):
         """Return True while the gate is allowing user speech downstream to STT."""
         if self._awake and self._clock() >= self._awake_until and not self._bot_speaking:
             self._awake = False
+            self._awake_until = 0.0
+            if self._detector is not None and hasattr(self._detector, "reset"):
+                self._detector.reset()
+            print("[WAKE GATE] Wake window expired -> sleeping (KWS reset)")
         return self._awake
 
     @property
     def bot_speaking(self) -> bool:
         """Return True while TTS playback is active."""
         return self._bot_speaking
+
+    def debug_state(self) -> dict[str, Any]:
+        """Expose live gate state for /health diagnostics."""
+        now = self._clock()
+        return {
+            "awake": self.is_awake,
+            "bot_speaking": self._bot_speaking,
+            "echo_cooldown_remaining_secs": round(max(0.0, self._echo_cooldown_until - now), 2),
+            "cached_greetings": len(self._wake_greetings),
+        }
+
+    def set_wake_greetings(self, greetings: Sequence[tuple[bytes, int, int, float]]) -> None:
+        """Install pre-synthesized PCM16 wake greetings."""
+        self._wake_greetings = list(greetings)
+        self._greeting_cursor = 0
 
     def open_wake_window(self, duration_secs: float | None = None, reason: str = "external") -> None:
         """Open the speech gate for `duration_secs` (or default wake window)."""
@@ -143,15 +235,25 @@ class WakeGateProcessor(FrameProcessor):
 
         if isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
+            self._bot_speaking_since = self._clock()
             await self.push_frame(frame, direction)
             return
 
         if isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
+            self._bot_speaking_since = 0.0
             now = self._clock()
             self._echo_cooldown_until = now + self._echo_cooldown_secs
             if self._awake:
                 self._awake_until = max(self._awake_until, now + self._follow_up_secs)
+            await self.push_frame(frame, direction)
+            return
+
+        if isinstance(frame, (CancelFrame, InterruptionFrame)):
+            if self._bot_speaking:
+                self._bot_speaking = False
+                self._bot_speaking_since = 0.0
+                self._echo_cooldown_until = self._clock() + self._echo_cooldown_secs
             await self.push_frame(frame, direction)
             return
 
@@ -162,26 +264,50 @@ class WakeGateProcessor(FrameProcessor):
 
         if isinstance(frame, InputAudioRawFrame) and direction == FrameDirection.DOWNSTREAM:
             now = self._clock()
+            if (
+                self._bot_speaking
+                and self._bot_speaking_since > 0.0
+                and (now - self._bot_speaking_since) >= self._bot_speaking_timeout_secs
+            ):
+                print("[WAKE GATE] Watchdog cleared stuck _bot_speaking lock")
+                self._bot_speaking = False
+                self._bot_speaking_since = 0.0
+
             # Half-duplex guard for Bluetooth HFP/A2DP speaker output on Pi 4
             if self._bot_speaking or now < self._echo_cooldown_until:
                 return
 
             if not self.is_awake:
                 detector = self._get_detector()
-                keyword = detector.process_pcm16(frame.audio)
+                try:
+                    keyword = detector.process_pcm16(frame.audio, run_vad=False)
+                except TypeError:
+                    keyword = detector.process_pcm16(frame.audio)
                 if not keyword:
                     return
 
                 self.open_wake_window(duration_secs=self._wake_window_secs, reason=f"kws:{keyword}")
                 print(f"[WAKE WORD] sherpa-onnx heard: '{keyword}'")
                 if self._play_chime:
-                    pcm, chime_sr, channels = _wav_to_pcm16(
-                        generate_chime_wav(sample_rate=self._out_sample_rate, duration_ms=55)
-                    )
-                    await self.push_frame(
-                        OutputAudioRawFrame(audio=pcm, sample_rate=chime_sr, num_channels=channels),
-                        FrameDirection.DOWNSTREAM,
-                    )
+                    if self._wake_greetings:
+                        pcm, greet_sr, channels, dur_secs = self._wake_greetings[
+                            self._greeting_cursor % len(self._wake_greetings)
+                        ]
+                        self._greeting_cursor += 1
+                        self._echo_cooldown_until = now + dur_secs + 0.30
+                        self._awake_until = max(self._awake_until, now + dur_secs + self._wake_window_secs)
+                        await self.push_frame(
+                            OutputAudioRawFrame(audio=pcm, sample_rate=greet_sr, num_channels=channels),
+                            FrameDirection.DOWNSTREAM,
+                        )
+                    else:
+                        pcm, chime_sr, channels = _wav_to_pcm16(
+                            generate_chime_wav(sample_rate=self._out_sample_rate, duration_ms=55)
+                        )
+                        await self.push_frame(
+                            OutputAudioRawFrame(audio=pcm, sample_rate=chime_sr, num_channels=channels),
+                            FrameDirection.DOWNSTREAM,
+                        )
                 return
 
             await self.push_frame(frame, direction)
@@ -216,6 +342,33 @@ def _create_default_tts() -> FrameProcessor:
         download_dir=piper_dir,
         settings=PiperTTSService.Settings(voice=ai_config.PIPER_VOICE_MODEL),
     )
+
+
+def trim_context_messages(context: LLMContext, max_messages: int = 16) -> None:
+    """Keep a bounded sliding window of recent messages without splitting tool pairs."""
+    messages = context.get_messages() if hasattr(context, "get_messages") else getattr(context, "messages", None)
+    if not isinstance(messages, list) or len(messages) <= max_messages:
+        return
+    start_idx = len(messages) - max_messages
+    while start_idx < len(messages) and messages[start_idx].get("role") == "tool":
+        start_idx += 1
+    if start_idx > 0:
+        del messages[:start_idx]
+
+
+class ContextTrimProcessor(FrameProcessor):
+    """Trim LLMContext before each LLM turn so multi-command sessions never bloat."""
+
+    def __init__(self, context: LLMContext, max_messages: int = 16) -> None:
+        super().__init__()
+        self._context = context
+        self._max_messages = max_messages
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM:
+            trim_context_messages(self._context, max_messages=self._max_messages)
+        await self.push_frame(frame, direction)
 
 
 class PipecatVoiceRuntime:
@@ -288,15 +441,33 @@ class PipecatVoiceRuntime:
         audio_in = self._input_processor or transport.input()  # type: ignore[union-attr]
         audio_out = self._output_processor or transport.output()  # type: ignore[union-attr]
 
+        boot_t0 = time.monotonic()
+        tts = self._tts_processor or _create_default_tts()
+        cached_greetings: list[tuple[bytes, int, int, float]] = []
+        if self._tts_processor is None and ai_config.WAKE_REPLY_STYLE == "jarvis":
+            cached_greetings = synthesize_wake_greetings(
+                user_name=ai_config.ARGUS_USER_NAME,
+                piper_dir=pathlib.Path(ai_config.PIPER_MODEL_DIR),
+                voice_name=ai_config.PIPER_VOICE_MODEL,
+                target_sample_rate=24000,
+            )
+            if cached_greetings:
+                print(
+                    f"[WAKE GREETING] Pre-cached {len(cached_greetings)} Jarvis replies "
+                    f"for '{ai_config.ARGUS_USER_NAME}' in {time.monotonic() - boot_t0:.2f}s"
+                )
+
         self.wake_gate = WakeGateProcessor(
             detector=self._detector,
             play_chime=bool(ai_config.WAKE_WORD_CHIME),
             out_sample_rate=24000,
+            wake_greetings=cached_greetings,
         )
         if self._detector is None and self._stt_processor is None:
+            t_kws = time.monotonic()
             print("[PIPECAT] Loading sherpa-onnx KWS + Silero VAD...")
             self.wake_gate._get_detector()
-            print("[PIPECAT] sherpa-onnx KWS + Silero VAD ready.")
+            print(f"[PIPECAT] sherpa-onnx KWS + Silero VAD ready in {time.monotonic() - t_kws:.2f}s.")
 
         stt = self._stt_processor or GroqSTTService(
             api_key=self._groq_api_key,
@@ -314,8 +485,6 @@ class PipecatVoiceRuntime:
             if hasattr(llm, "register_function"):
                 llm.register_function(name, handler)
 
-        tts = self._tts_processor or _create_default_tts()
-
         tools_schema: ToolsSchema | Any = (
             ToolsSchema(standard_tools=self._tools) if self._tools else []
         )
@@ -331,13 +500,14 @@ class PipecatVoiceRuntime:
             empty_user_turn=None,
         )
         context_pair = LLMContextAggregatorPair(self.context, user_params=user_params)
+        context_trim = ContextTrimProcessor(self.context, max_messages=16)
 
         stages: list[FrameProcessor] = [audio_in, self.wake_gate]
         if self._use_vad:
             stages.append(
                 VADProcessor(
                     vad_analyzer=SileroVADAnalyzer(
-                        params=VADParams(confidence=0.6, start_secs=0.15, stop_secs=0.45)
+                        params=VADParams(confidence=0.6, start_secs=0.15, stop_secs=0.2)
                     )
                 )
             )
@@ -345,6 +515,7 @@ class PipecatVoiceRuntime:
             [
                 stt,
                 context_pair.user(),
+                context_trim,
                 llm,
                 tts,
                 audio_out,

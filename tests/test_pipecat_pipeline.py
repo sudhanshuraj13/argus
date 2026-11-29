@@ -262,3 +262,84 @@ def test_voice_engine_falls_back_when_pipeline_speaker_returns_false(monkeypatch
         engine.set_pipeline_speaker(None)
 
     assert played == [(b"RIFF_FAKE_WAV", ".wav")]
+
+
+def test_wake_gate_resets_kws_on_timeout_and_recovers_stuck_bot_speaking() -> None:
+    from pipecat.frames.frames import BotStartedSpeakingFrame, OutputAudioRawFrame
+    from app.services.pipecat_agent import WakeGateProcessor
+
+    now = [10.0]
+    detector = MagicMock()
+    detector.process_pcm16.side_effect = ["@HEY_ARGUS", None, "@HEY_ARGUS"]
+    gate = WakeGateProcessor(
+        detector=detector,
+        wake_window_secs=5.0,
+        bot_speaking_timeout_secs=8.0,
+        play_chime=True,
+        wake_greetings=[(b"\x01\x00" * 240, 24000, 1, 0.01)],
+        clock=lambda: now[0],
+    )
+    collector = _FrameCollector()
+
+    async def scenario() -> None:
+        pipeline = Pipeline([gate, collector])
+        worker = PipelineWorker(
+            pipeline,
+            params=PipelineParams(allow_interruptions=True, enable_metrics=False, enable_usage_metrics=False),
+            idle_timeout_secs=None,
+            cancel_on_idle_timeout=False,
+        )
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        run_task = asyncio.create_task(runner.run())
+        await asyncio.sleep(0.05)
+
+        pcm = b"\x01\x00" * 1600
+        # 1. Trigger wake word -> should emit personalized PCM greeting
+        await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await asyncio.sleep(0.03)
+        assert gate.is_awake is True
+        assert any(isinstance(f, OutputAudioRawFrame) and f.audio == b"\x01\x00" * 240 for f in collector.downstream)
+
+        # 2. Simulate bot speaking without BotStoppedSpeakingFrame, then advance past watchdog
+        await collector.push_frame(BotStartedSpeakingFrame(), FrameDirection.UPSTREAM)
+        await asyncio.sleep(0.03)
+        assert gate.bot_speaking is True
+
+        now[0] += 9.0  # past 8s watchdog AND past 5s wake window
+        await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await asyncio.sleep(0.03)
+
+        # Watchdog cleared _bot_speaking, expired wake window reset detector, and KWS is ready again!
+        assert gate.bot_speaking is False
+        assert detector.reset.call_count >= 1
+
+        # 3. Subsequent wake word triggers again cleanly
+        await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await asyncio.sleep(0.03)
+        assert gate.is_awake is True
+
+        await worker.queue_frame(EndFrame())
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+    asyncio.run(scenario())
+
+
+def test_wake_greeting_phrases_and_context_trimming() -> None:
+    from pipecat.processors.aggregators.llm_context import LLMContext
+    from app.services.pipecat_agent import build_wake_greeting_phrases, trim_context_messages
+
+    phrases = build_wake_greeting_phrases("Sudhanshu")
+    assert len(phrases) == 4
+    assert any("Sudhanshu" in p for p in phrases)
+    assert any("how may I help you" in p for p in phrases)
+
+    msgs = [{"role": "user", "content": f"u{i}"} for i in range(18)]
+    msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]})
+    msgs.append({"role": "tool", "content": "ok", "tool_call_id": "1"})
+    msgs.append({"role": "assistant", "content": "done"})
+    ctx = LLMContext(messages=msgs)
+    trim_context_messages(ctx, max_messages=4)
+    kept = ctx.get_messages()
+    assert len(kept) <= 4
+    assert kept[0]["role"] != "tool"

@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import os
 import socket
+import threading
+import time
 from typing import Any
 
 from fastapi import FastAPI
@@ -20,7 +22,19 @@ from app.services.voice import voice_engine
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
-    load_models()
+    boot_t0 = time.monotonic()
+
+    def _bg_load_models() -> None:
+        t_yolo = time.monotonic()
+        try:
+            load_models()
+            print(f"[BOOT] Local YOLO/currency models ready in {time.monotonic() - t_yolo:.2f}s")
+        except Exception as exc:
+            print(f"[BOOT] Background model load skipped: {exc}")
+
+    # Load YOLO/currency models in background so Pipecat wake-word starts immediately
+    threading.Thread(target=_bg_load_models, daemon=True, name="argus-model-loader").start()
+
     pipecat_enabled = os.getenv("ARGUS_PIPECAT_ENABLED", "1").strip().lower() not in {
         "0",
         "false",
@@ -28,10 +42,12 @@ async def _lifespan(app: FastAPI):
     }
     if settings.wake_word_enabled and pipecat_enabled:
         try:
+            t_ai = time.monotonic()
             from tools import build_argus_tools
             from app.services.pipecat_agent import PipecatVoiceRuntime
 
             ai_assistant.init_ai_assistant()
+            print(f"[BOOT] AI assistant initialized in {time.monotonic() - t_ai:.2f}s")
             schemas, handlers = build_argus_tools(
                 vision=ai_assistant.vision_module,
                 memory=ai_assistant.memory_manager,
@@ -50,7 +66,7 @@ async def _lifespan(app: FastAPI):
         except Exception as exc:
             print(f"[PIPECAT] Startup skipped cleanly: {exc}")
 
-    print("ARGUS backend started")
+    print(f"ARGUS backend started in {time.monotonic() - boot_t0:.2f}s")
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.connect(("8.8.8.8", 80))
@@ -95,6 +111,7 @@ def create_app() -> FastAPI:
         from app.services.detectors import currency_model, object_model
 
         runtime = ai_assistant.pipecat_runtime or getattr(app.state, "pipecat_runtime", None)
+        wake_gate = getattr(runtime, "wake_gate", None) if runtime is not None else None
         return {
             "ok": True,
             "object_model_loaded": object_model is not None,
@@ -102,6 +119,7 @@ def create_app() -> FastAPI:
             "tts_enabled": settings.tts_enabled,
             "wake_word_enabled": settings.wake_word_enabled,
             "pipecat_active": bool(runtime and getattr(runtime, "is_running", False)),
+            "wake_gate": wake_gate.debug_state() if wake_gate is not None and hasattr(wake_gate, "debug_state") else None,
         }
 
     return app

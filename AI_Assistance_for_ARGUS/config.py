@@ -37,6 +37,8 @@ SHERPA_KWS_MODEL_NAME = os.getenv("SHERPA_KWS_MODEL_NAME", "sherpa-onnx-kws-zipf
 SHERPA_KWS_MODEL_DIR = _resolve_local_path(os.getenv("SHERPA_KWS_MODEL_DIR", f"models/{SHERPA_KWS_MODEL_NAME}"))
 SILERO_VAD_MODEL_PATH = _resolve_local_path(os.getenv("SILERO_VAD_MODEL_PATH", "models/silero_vad.onnx"))
 WAKE_WORD_CHIME = os.getenv("WAKE_WORD_CHIME", "1").strip().lower() not in ("0", "false", "no", "off")
+ARGUS_USER_NAME = os.getenv("ARGUS_USER_NAME", "Sudhanshu").strip() or "Sudhanshu"
+WAKE_REPLY_STYLE = os.getenv("WAKE_REPLY_STYLE", "jarvis").strip().lower()
 VOSK_MODEL_NAME = os.getenv("VOSK_MODEL_NAME", "vosk-model-small-en-in-0.4")
 VOSK_MODEL_DIR = _resolve_local_path(os.getenv("VOSK_MODEL_DIR", f"models/{VOSK_MODEL_NAME}"))
 
