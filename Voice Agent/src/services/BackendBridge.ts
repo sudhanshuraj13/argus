@@ -24,6 +24,7 @@ export const PI_STATUS_STORAGE_KEY = "argus.piConnectionStatus"
 export class BackendBridge {
   private isRunning = false
   private timerId: ReturnType<typeof setTimeout> | null = null
+  private pingTimerId: ReturnType<typeof setInterval> | null = null
   private ws: WebSocket | null = null
   private reconnectDelayMs = 1000
   private backendUrl: string
@@ -91,9 +92,28 @@ export class BackendBridge {
   }
 
   startPolling(onCommandReceived: (task: PendingTask) => Promise<string>): void {
-    if (this.isRunning) return
+    this.savedExecutor = onCommandReceived
+    if (this.isRunning) {
+      this.ensureConnected()
+      return
+    }
     this.isRunning = true
     this.connectWebSocket(onCommandReceived)
+  }
+
+  ensureConnected(): void {
+    if (!this.isRunning || !this.savedExecutor) return
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+      void this.pollHttpOnce()
+      this.connectWebSocket()
+    } else if (this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: "ping" }))
+      } catch {
+        this.closeSocket()
+        this.connectWebSocket()
+      }
+    }
   }
 
   private savedExecutor: ((task: PendingTask) => Promise<string>) | null = null
@@ -113,6 +133,16 @@ export class BackendBridge {
       ws.onopen = () => {
         this.reconnectDelayMs = 1000
         this.updateState("connected")
+        if (this.pingTimerId) clearInterval(this.pingTimerId)
+        this.pingTimerId = setInterval(() => {
+          if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({ type: "ping" }))
+            } catch {
+              ws.close()
+            }
+          }
+        }, 20000)
       }
 
       ws.onmessage = (event) => {
@@ -174,6 +204,10 @@ export class BackendBridge {
     if (this.timerId) {
       clearTimeout(this.timerId)
       this.timerId = null
+    }
+    if (this.pingTimerId) {
+      clearInterval(this.pingTimerId)
+      this.pingTimerId = null
     }
     if (this.ws) {
       try {

@@ -85,10 +85,119 @@ if (chrome.storage?.onChanged) {
   })
 }
 
+if (chrome.alarms) {
+  void chrome.alarms.create("argus-ws-keepalive", { periodInMinutes: 0.4 })
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === "argus-ws-keepalive") {
+      bridge.ensureConnected()
+    }
+  })
+}
+
+chrome.runtime.onStartup?.addListener(() => {
+  bridge.ensureConnected()
+})
+
+chrome.tabs.onActivated?.addListener(() => {
+  bridge.ensureConnected()
+})
+
+async function handleNativeBrowserControl(rawCmd: string): Promise<string | null> {
+  // Close all / both tabs
+  if (/\bclose\b.*\b(all|both|every)\b.*\btabs?\b/.test(rawCmd)) {
+    const tabs = await chrome.tabs.query({ currentWindow: true })
+    const ids = tabs.map((t) => t.id).filter((id): id is number => typeof id === "number")
+    if (!ids.length) return "There are no open tabs to close."
+    await chrome.tabs.create({ url: "chrome://newtab", active: true })
+    await chrome.tabs.remove(ids)
+    return `Closed ${ids.length} tab${ids.length === 1 ? "" : "s"}.`
+  }
+
+  // Close specific site tab (e.g. "close the current YouTube tab") or active tab
+  if (/\bclose\b.*\btab\b/.test(rawCmd) || rawCmd === "close youtube") {
+    if (rawCmd.includes("youtube")) {
+      const ytTabs = await chrome.tabs.query({ url: ["*://*.youtube.com/*", "*://youtu.be/*"] })
+      const ytIds = ytTabs.map((t) => t.id).filter((id): id is number => typeof id === "number")
+      if (ytIds.length) {
+        await chrome.tabs.remove(ytIds)
+        return `Closed ${ytIds.length} YouTube tab${ytIds.length === 1 ? "" : "s"}.`
+      }
+    }
+    const [active] = await chrome.tabs.query({ active: true, currentWindow: true })
+    if (active?.id) {
+      await chrome.tabs.remove(active.id)
+      return "Closed the current tab."
+    }
+    return "No active tab found to close."
+  }
+
+  // Stop / pause music or video cleanly without requiring content script messaging
+  if (/\b(stop|pause)\b.*\b(music|song|video|audio|playing|youtube|playback)\b/.test(rawCmd)) {
+    const audibleTabs = await chrome.tabs.query({ audible: true })
+    const targetTab =
+      audibleTabs[0] ||
+      (await chrome.tabs.query({ url: ["*://*.youtube.com/*", "*://youtu.be/*"] }))[0] ||
+      (await chrome.tabs.query({ active: true, currentWindow: true }))[0]
+    if (!targetTab?.id) return "No playing media tab found."
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id },
+        func: () => {
+          document.querySelectorAll("video, audio").forEach((el) => {
+            try {
+              ;(el as HTMLMediaElement).pause()
+            } catch {
+              // ignore
+            }
+          })
+        }
+      })
+      return "Paused playback."
+    } catch {
+      await chrome.tabs.update(targetTab.id, { muted: true })
+      return "Muted the active media tab."
+    }
+  }
+
+  if (/^(go back|back|previous page)$/.test(rawCmd)) {
+    const [active] = await chrome.tabs.query({ active: true, currentWindow: true })
+    if (active?.id) {
+      await chrome.tabs.goBack(active.id)
+      return "Went back to the previous page."
+    }
+  }
+
+  if (/^(go forward|forward|next page)$/.test(rawCmd)) {
+    const [active] = await chrome.tabs.query({ active: true, currentWindow: true })
+    if (active?.id) {
+      await chrome.tabs.goForward(active.id)
+      return "Went forward."
+    }
+  }
+
+  if (/^(reload|refresh)( (this|the) page)?$/.test(rawCmd)) {
+    const [active] = await chrome.tabs.query({ active: true, currentWindow: true })
+    if (active?.id) {
+      await chrome.tabs.reload(active.id)
+      return "Reloaded the page."
+    }
+  }
+
+  return null
+}
+
 bridge.startPolling(async (task) => {
+  const startedAt = Date.now()
   console.log(`[ARGUS Background] Received command from voice bridge: "${task.command}"`)
 
   const rawCmd = (task.command || "").toLowerCase().trim().replace(/[.,!?;:]+$/, "")
+
+  // 0. Native Chrome tab & media controls (<10ms, works on any tab)
+  const nativeResult = await handleNativeBrowserControl(rawCmd)
+  if (nativeResult) {
+    console.log(`[ARGUS Timing] "${task.command}" finished in ${Date.now() - startedAt}ms`)
+    return nativeResult
+  }
 
   // Fast direct navigation dictionary
   const directUrls: Record<string, string> = {
@@ -137,13 +246,17 @@ bridge.startPolling(async (task) => {
     }
 
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
-    if (tab?.id) {
-      const response = await chrome.tabs.sendMessage(tab.id, {
-        type: "ARGUS_RUN_COMMAND",
-        command: task.command,
-      })
-      if (response?.ok) {
-        return response.result || `Command "${task.command}" executed.`
+    if (tab?.id && tab.url && !tab.url.startsWith("chrome://")) {
+      try {
+        const response = await chrome.tabs.sendMessage(tab.id, {
+          type: "ARGUS_RUN_COMMAND",
+          command: task.command,
+        })
+        if (response?.ok) {
+          return response.result || `Command "${task.command}" executed.`
+        }
+      } catch {
+        // Content script not injected on this tab; return clean message instead of raw Chrome error
       }
     }
     throw agentErr

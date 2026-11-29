@@ -9,6 +9,7 @@
     "description": "Voice-first AI browser automation assistant.",
     "permissions": [
       "activeTab",
+      "alarms",
       "debugger",
       "scripting",
       "storage",
