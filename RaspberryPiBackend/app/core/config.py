@@ -33,7 +33,7 @@ class Settings:
     piper_voice_model: str = os.getenv("PIPER_VOICE_MODEL", "en_US-lessac-medium")
     wake_word_enabled: bool = os.getenv("WAKE_WORD_ENABLED", "1") not in {"0", "false", "False"}
     wake_word_phrase: str = os.getenv("WAKE_WORD_PHRASE", "hey argus")
-    wake_word_engine: str = os.getenv("WAKE_WORD_ENGINE", "vosk")
+    wake_word_engine: str = os.getenv("WAKE_WORD_ENGINE", "sherpa_kws")
     vosk_model_name: str = os.getenv("VOSK_MODEL_NAME", "vosk-model-small-en-in-0.4")
     obstacle_distance_cm: float = float(os.getenv("OBSTACLE_DISTANCE_CM", "80"))
     groq_api_key: str = os.getenv("GROQ_API_KEY", "")

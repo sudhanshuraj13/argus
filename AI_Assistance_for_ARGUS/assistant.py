@@ -11,6 +11,7 @@ dedicated fast-path router model configuration, and end-to-end telemetry profili
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -18,8 +19,7 @@ from datetime import datetime
 from typing import Any, Dict, Literal, Optional, Tuple
 
 import requests
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_openai import ChatOpenAI
+from openai import OpenAI
 from pydantic import BaseModel, Field
 
 from config import (
@@ -39,9 +39,48 @@ from vision import VisionModule
 
 class RouteIntent(BaseModel):
     """Structured output schema for ARGUS intent classification."""
+
     intent: Literal["ocr", "currency", "note", "object", "scene", "time", "date", "browser", "general"] = Field(
         description="The primary intent classification for the visually impaired user query."
     )
+
+
+class _OpenAIChatClient:
+    """Thin wrapper around openai.OpenAI eliminating LangChain runtime overhead."""
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str,
+        model: str,
+        temperature: float = 0.0,
+        request_timeout: float = 10.0,
+    ) -> None:
+        self.model_name = model
+        self.temperature = temperature
+        self._sdk = OpenAI(api_key=api_key, base_url=base_url, timeout=request_timeout)
+
+    def chat(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 180,
+        temperature: float | None = None,
+        json_mode: bool = False,
+    ) -> str:
+        kwargs: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": self.temperature if temperature is None else temperature,
+            "max_tokens": max_tokens,
+        }
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        resp = self._sdk.chat.completions.create(**kwargs)
+        return str(resp.choices[0].message.content or "")
 
 
 class AssistantEngine:
@@ -79,31 +118,31 @@ class AssistantEngine:
 
         self.model = model
         self.client = None
-        if api_key:
+        if api_key and base_url and model:
             try:
-                self.client = ChatOpenAI(
+                self.client = _OpenAIChatClient(
                     api_key=api_key,
                     base_url=base_url,
                     model=model,
-                    temperature=0,
+                    temperature=0.0,
                     request_timeout=10.0,
                 )
                 print(f"[AssistantEngine] LLM client initialized: {model} on {base_url}")
             except Exception as e:
-                print(f"[AssistantEngine] ChatOpenAI init failed: {e}")
+                print(f"[AssistantEngine] LLM client init failed: {e}")
 
         # Fallback to Groq if main client unavailable
         if not self.client and GROQ_API_KEY:
             try:
-                self.client = ChatOpenAI(
+                self.client = _OpenAIChatClient(
                     api_key=GROQ_API_KEY,
                     base_url=GROQ_BASE_URL,
                     model=GROQ_TEXT_MODEL,
-                    temperature=0,
+                    temperature=0.0,
                 )
                 print(f"[AssistantEngine] Using Groq LLM as text engine: {GROQ_TEXT_MODEL}")
             except Exception as e:
-                print(f"[AssistantEngine] Groq ChatOpenAI fallback failed: {e}")
+                print(f"[AssistantEngine] Groq client fallback failed: {e}")
 
         if not self.client:
             print("[AssistantEngine] Warning: No valid LLM client configured (GROQ_API_KEY / KIMI_API_KEY missing).")
@@ -116,11 +155,11 @@ class AssistantEngine:
         self.router_client = self.client
         if router_model and api_key:
             try:
-                self.router_client = ChatOpenAI(
+                self.router_client = _OpenAIChatClient(
                     api_key=api_key,
-                    base_url=router_base_url or base_url,
+                    base_url=router_base_url or base_url or GROQ_BASE_URL,
                     model=router_model,
-                    temperature=0,
+                    temperature=0.0,
                     request_timeout=3.0,
                 )
                 print(f"[AssistantEngine] Fast-path router model active: {router_model}")
@@ -132,24 +171,17 @@ class AssistantEngine:
         self.fallback_client = None
         if GROQ_API_KEY and GROQ_FALLBACK_TEXT_MODEL and GROQ_FALLBACK_TEXT_MODEL != model:
             try:
-                self.fallback_client = ChatOpenAI(
+                self.fallback_client = _OpenAIChatClient(
                     api_key=GROQ_API_KEY,
                     base_url=GROQ_BASE_URL,
                     model=GROQ_FALLBACK_TEXT_MODEL,
                     temperature=0.3,
-                    reasoning_effort="low",
                     request_timeout=10.0,
                 )
             except Exception:
                 self.fallback_client = None
 
-        # Initialize LangGraph StateGraph
-        try:
-            from agent_graph import build_argus_graph
-            self.graph = build_argus_graph(self)
-        except Exception as e:
-            print(f"[AssistantEngine] LangGraph init notice: {e}")
-            self.graph = None
+        self.graph = None
 
     @property
     def local_detector(self):
@@ -278,50 +310,40 @@ class AssistantEngine:
         ):
             return "object"
 
-        prompt = ChatPromptTemplate.from_messages([
-            ("system",
-             "You are the Supervisor Router for ARGUS, an AI smart glasses system for visually impaired users. "
-             "Classify the user's spoken query into exactly ONE intent.\n\n"
-             "Intent definitions:\n"
-             "- ocr: Reading text, documents, signboards, labels, or printed words from the camera.\n"
-             "- currency: Identifying Indian banknotes (₹10, ₹20, ₹50, ₹100, ₹200, ₹500), cash, coins, or denominations.\n"
-             "- note: Saving personal reminders, dictating memos, or reading back saved notes/reminders.\n"
-             "- object: Locating objects, identifying what the user is holding, or detecting items nearby.\n"
-             "- scene: Describing the surroundings, hazards, environment, or what is ahead.\n"
-             "- browser: Web browsing actions, web search, looking up online news or articles, opening websites or videos, controlling browser tabs (e.g. 'open YouTube', 'give me today\'s news', 'search Google for weather', 'go to wikipedia', 'play music on youtube', 'check flight prices', 'open amazon', 'show me latest tech news').\n"
-             "- time: Inquiring about the current time.\n"
-             "- date: Inquiring about the current date or day of the week.\n"
-             "- general: General conversation, greetings, or any query that does not fit the above.\n\n"
-             "DISAMBIGUATION RULE (CRITICAL):\n"
-             "In Indian English, 'note' can mean a physical currency banknote OR a personal text reminder.\n"
-             "- If the user refers to physical cash, rupees, bills, or money (e.g. 'what note is this', "
-             "'value of note', 'note in my hand'), classify as 'currency'.\n"
-             "- If the user refers to personal reminders, memos, or saved text (e.g. 'read my notes', "
-             "'take a note', 'save a reminder'), classify as 'note'.\n\n"
-             "Return ONLY the intent classification."),
-            ("human", "{query}"),
-        ])
+        router_system = (
+            "You are the Supervisor Router for ARGUS, an AI smart glasses system for visually impaired users. "
+            "Classify the user's spoken query into a JSON object {\"intent\": \"<one>\"}.\n\n"
+            "Intent definitions:\n"
+            "- ocr: Reading text, documents, signboards, labels, or printed words from the camera.\n"
+            "- currency: Identifying Indian banknotes (₹10, ₹20, ₹50, ₹100, ₹200, ₹500), cash, coins, or denominations.\n"
+            "- note: Saving personal reminders, dictating memos, or reading back saved notes/reminders.\n"
+            "- object: Locating objects, identifying what the user is holding, or detecting items nearby.\n"
+            "- scene: Describing the surroundings, hazards, environment, or what is ahead.\n"
+            "- browser: Web browsing actions, web search, looking up online news or articles, opening websites or videos, controlling browser tabs.\n"
+            "- time: Inquiring about the current time.\n"
+            "- date: Inquiring about the current date or day of the week.\n"
+            "- general: General conversation, greetings, or any query that does not fit the above.\n\n"
+            "DISAMBIGUATION RULE (CRITICAL):\n"
+            "In Indian English, 'note' can mean a physical currency banknote OR a personal text reminder.\n"
+            "- If physical cash, rupees, bills, or money -> 'currency'.\n"
+            "- If personal reminders or saved memos -> 'note'."
+        )
 
         try:
             active_client = self.router_client or self.client
             if active_client:
-                chain = prompt | active_client.with_structured_output(RouteIntent)
-                result = chain.invoke({"query": query})
-                return result.intent
+                raw = active_client.chat(router_system, query, max_tokens=60, temperature=0.0, json_mode=True)
+                parsed = RouteIntent(**json.loads(raw))
+                return parsed.intent
             return "general"
         except Exception as e:
             print(f"[AssistantEngine] Intent classification fallback to 'general' ({type(e).__name__}): {e}")
             return "general"
 
-    # ── Supervisor Agent Routing (LangGraph) ──────────────
-
     def process(self, query: str) -> Tuple[str, str, Optional[object], Dict[str, float]]:
         """
-        Supervisor Agent main entry point:
-        Executes query through the LangGraph StateGraph workflow with telemetry profiling.
-
-        Returns:
-            Tuple of (response_text, intent_type, extra_data, metrics_dict).
+        Supervisor Agent main entry point returning
+        (response_text, intent_type, extra_data, metrics_dict).
         """
         if not query or not query.strip():
             return (
@@ -331,28 +353,7 @@ class AssistantEngine:
                 {"router_latency_ms": 0.0, "node_latency_ms": 0.0, "total_latency_ms": 0.0},
             )
 
-        # Execute through LangGraph StateGraph if available
-        if self.graph:
-            initial_state = {
-                "user_query": query,
-                "intent": "general",
-                "pil_image": None,
-                "response": "",
-                "history": [],
-                "error": None,
-                "metrics": {},
-            }
-            try:
-                final_state = self.graph.invoke(initial_state)
-                response = final_state.get("response", "")
-                intent = final_state.get("intent", "general")
-                pil_image = final_state.get("pil_image", None)
-                metrics = final_state.get("metrics", {})
-                return response, intent, pil_image, metrics
-            except Exception as e:
-                print(f"[LangGraph] Execution fallback: {e}")
-
-        # Fallback direct routing with manual timing
+        # Direct deterministic / lightweight routing with manual timing
         t0_router = time.perf_counter()
         intent = self.classify_intent(query)
         router_ms = (time.perf_counter() - t0_router) * 1000.0
@@ -389,15 +390,10 @@ class AssistantEngine:
 
     def _generate_text(self, prompt: str) -> str:
         """Generate spoken conversational text using Groq open-weights models with per-model fallback."""
-        messages = [
-            ("system", ASSISTANT_SYSTEM_PROMPT),
-            ("human", prompt),
-        ]
         clients = [c for c in (self.client, self.fallback_client) if c is not None]
         for client in clients:
             try:
-                response = client.invoke(messages, max_tokens=180, temperature=0.5)
-                raw = str(response.content or "")
+                raw = client.chat(ASSISTANT_SYSTEM_PROMPT, prompt, max_tokens=180, temperature=0.5)
                 answer = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
                 if answer:
                     return answer

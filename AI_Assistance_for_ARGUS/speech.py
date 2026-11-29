@@ -6,6 +6,8 @@ STT: Google Web Speech API via SpeechRecognition library.
 TTS: Microsoft Edge TTS for natural-sounding voice output.
 """
 
+from __future__ import annotations
+
 import asyncio
 import ctypes
 import io
@@ -22,10 +24,18 @@ import urllib.request
 import wave
 import zipfile
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
-import speech_recognition as sr
-import edge_tts
+try:
+    import speech_recognition as sr  # type: ignore
+except ImportError:  # pragma: no cover - optional legacy dependency removed cleanly
+    sr = None  # type: ignore[assignment]
+
+try:
+    import edge_tts  # type: ignore
+except ImportError:  # pragma: no cover - optional fallback if installed
+    edge_tts = None  # type: ignore[assignment]
+
 from openai import OpenAI
 
 from config import (
@@ -383,13 +393,13 @@ class SpeechManager:
         self.tts_rate = tts_rate
         self.listen_timeout = listen_timeout
         self.phrase_time_limit = phrase_time_limit
-        self.recognizer = sr.Recognizer()
-
-        # Audio sensitivity & noise tuning (disable upward drift so Bluetooth mics stay responsive)
-        self.recognizer.energy_threshold = ENERGY_THRESHOLD
-        self.recognizer.dynamic_energy_threshold = False
-        self.recognizer.pause_threshold = 0.55
-        self.recognizer.non_speaking_duration = 0.55
+        self.recognizer = sr.Recognizer() if sr is not None else None
+        if self.recognizer is not None:
+            # Audio sensitivity & noise tuning (disable upward drift so Bluetooth mics stay responsive)
+            self.recognizer.energy_threshold = ENERGY_THRESHOLD
+            self.recognizer.dynamic_energy_threshold = False
+            self.recognizer.pause_threshold = 0.55
+            self.recognizer.non_speaking_duration = 0.55
 
         # Initialize ultra-fast Groq Whisper client if key available (ponytail: reuse OpenAI client)
         self.groq_client = None
@@ -611,6 +621,8 @@ class SpeechManager:
         Listen for speech via the system microphone.
         Returns (transcript, error_message). One will always be None.
         """
+        if sr is None or self.recognizer is None:
+            return None, "Microphone fallback requires the Pipecat runtime or SpeechRecognition."
         try:
             mic_idx = self.get_laptop_mic_index()
             mic_kwargs = {"device_index": mic_idx} if mic_idx is not None else {}
@@ -641,22 +653,31 @@ class SpeechManager:
             transcript = self.recognizer.recognize_google(audio)
             return transcript.strip(), None
 
-        except sr.WaitTimeoutError:
-            return None, "No speech detected. Please try again."
-        except sr.UnknownValueError:
-            return None, "Could not understand the audio. Please speak clearly."
-        except sr.RequestError as e:
-            return None, f"Speech recognition service error: {e}"
         except OSError:
             return None, "Microphone not found. Please check your audio input device."
         except Exception as e:
+            err_name = type(e).__name__
+            if err_name == "WaitTimeoutError":
+                return None, "No speech detected. Please try again."
+            if err_name == "UnknownValueError":
+                return None, "Could not understand the audio. Please speak clearly."
+            if err_name == "RequestError":
+                return None, f"Speech recognition service error: {e}"
             return None, f"Unexpected speech error: {e}"
 
     def check_microphone(self) -> bool:
         """Check whether a microphone is available."""
         try:
-            mic_list = sr.Microphone.list_microphone_names()
-            return len(mic_list) > 0
+            if sr is not None:
+                mic_list = sr.Microphone.list_microphone_names()
+                return len(mic_list) > 0
+            import pyaudio  # type: ignore
+
+            pa = pyaudio.PyAudio()
+            try:
+                return pa.get_device_count() > 0
+            finally:
+                pa.terminate()
         except Exception:
             return False
 
@@ -841,7 +862,9 @@ class SpeechManager:
             return asyncio.run(self._async_synthesize(text))
 
     async def _async_synthesize(self, text: str) -> bytes:
-        """Async edge-tts synthesis returning MP3 bytes."""
+        """Async edge-tts synthesis returning MP3 bytes when edge_tts is installed."""
+        if edge_tts is None:
+            raise RuntimeError("edge_tts package not installed; using local Piper TTS")
         # Detect Devanagari / Hindi characters and use natural Indian Hindi voice
         selected_voice = self.tts_voice
         if any('\u0900' <= char <= '\u097f' for char in text):

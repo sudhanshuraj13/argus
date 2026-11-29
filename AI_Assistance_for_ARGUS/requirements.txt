@@ -2,19 +2,14 @@
 # Install with: pip install -r requirements.txt
 --extra-index-url https://download.pytorch.org/whl/cpu
 
-# Cloud LLM / Multi-Agent Orchestration
-langchain-openai>=0.3.0
-langchain-core>=0.3.0
-langgraph>=0.2.0
+# Cloud LLM & Structured Outputs
 openai>=1.0.0
+pydantic>=2.0.0
 
-# Pipecat + Zero-Token Offline KWS/VAD + Speech-to-Text & Text-to-Speech
+# Pipecat Streaming Pipeline + Zero-Token Offline KWS/VAD + Neural TTS
 pipecat-ai[local,groq,piper]>=1.17.0
 sherpa-onnx>=2.0.3
-SpeechRecognition>=3.10.0
-vosk>=0.3.45
 piper-tts>=1.2.0
-edge-tts>=6.1.0
 PyAudio>=0.2.14
 
 # Vision & Offline Edge Models (CPU-only PyTorch + Headless OpenCV + YOLOv11n + Tesseract OCR)

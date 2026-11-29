@@ -238,6 +238,11 @@ class PipecatVoiceRuntime:
         self._thread: threading.Thread | None = None
         self._stop_requested = False
 
+    @property
+    def is_running(self) -> bool:
+        """Return True when the Pipecat background runtime thread is active."""
+        return bool(self._thread and self._thread.is_alive() and not self._stop_requested)
+
     def build_task(self) -> PipelineWorker:
         """Assemble the Pipecat pipeline and wrap it in a non-expiring PipelineWorker."""
         if not self._groq_api_key and (self._stt_processor is None or self._llm_processor is None):

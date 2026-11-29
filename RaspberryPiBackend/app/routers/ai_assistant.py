@@ -22,8 +22,15 @@ assistant_engine: Any | None = None
 memory_manager: Any | None = None
 vision_module: Any | None = None
 speech_manager: Any | None = None
+pipecat_runtime: Any | None = None
 _trigger_lock = threading.Lock()
 _cached_esp32_url: str = ""
+
+
+def set_pipecat_runtime(runtime: Any | None) -> None:
+    """Attach or detach the active Pipecat voice runtime for button triggers."""
+    global pipecat_runtime
+    pipecat_runtime = runtime
 
 CURRENCY_LABELS = {
     "0": "coin",
@@ -191,6 +198,15 @@ def trigger_glasses_button(action: str):
         init_ai_assistant()
 
         if action == "voice":
+            if pipecat_runtime is not None and getattr(pipecat_runtime, "is_running", False):
+                pipecat_runtime.open_listen_window(duration_secs=10.0)
+                return {
+                    "ok": True,
+                    "action": "voice",
+                    "mode": "pipecat_listen_window",
+                    "message": "Yes? I'm listening.",
+                }
+
             if speech_manager is None or assistant_engine is None:
                 raise HTTPException(status_code=500, detail="Voice assistant is not initialized.")
 

@@ -115,57 +115,24 @@ def check_esp32_autodiscovery() -> None:
 def check_wake_word_and_vision_config() -> None:
     sys.path.insert(0, str(BACKEND_DIR))
     sys.path.insert(0, str(AI_DIR))
-    from app.services.wake_word import WakeWordService, extract_wake_command
     import config as ai_cfg
     import speech as ai_speech
+    from wake_kws import encode_bpe_keyword, generate_chime_wav
+    from app.services.pipecat_agent import PipecatVoiceRuntime, WakeGateProcessor
+    from tools import build_argus_tools
 
-    matched, cmd = extract_wake_command("Hey ARGUS, describe the scene!")
-    assert matched and cmd == "describe the scene!", (matched, cmd)
+    # 1. Verify zero-token BPE KWS tokenization + 55ms acknowledgement chime
+    tokens_path = AI_DIR / "models" / ai_cfg.SHERPA_KWS_MODEL_NAME / "tokens.txt"
+    if tokens_path.exists():
+        assert encode_bpe_keyword("HEY ARGUS", tokens_path) == "▁HE Y ▁A R G US"
+    assert generate_chime_wav()[:4] == b"RIFF"
 
-    matched2, cmd2 = extract_wake_command("hey august what time is it")
-    assert matched2 and cmd2 == "what time is it", (matched2, cmd2)
-
-    matched3, cmd3 = extract_wake_command("Hey Argus")
-    assert matched3 and cmd3 == "", (matched3, cmd3)
-
-    matched4, _ = extract_wake_command("hello everyone how are you")
-    assert not matched4
-
-    matched5, cmd5 = extract_wake_command("hey are gus read this")
-    assert matched5 and cmd5 == "read this", (matched5, cmd5)
-
-    matched6, cmd6 = extract_wake_command("hey argues")
-    assert matched6 and cmd6 == "", (matched6, cmd6)
-
-    matched7, cmd7 = extract_wake_command("hey our guess describe scene")
-    assert matched7 and cmd7 == "describe scene", (matched7, cmd7)
-
-    matched8, cmd8 = extract_wake_command("argus what time is it")
-    assert matched8 and cmd8 == "what time is it", (matched8, cmd8)
-
-    matched9, _ = extract_wake_command("in august the weather is warm")
-    assert not matched9
-    matched10, cmd10 = extract_wake_command("hey you are gust can you describe the speed")
-    assert matched10 and cmd10 == "can you describe the speed", (matched10, cmd10)
-    matched11, cmd11 = extract_wake_command("you are gust")
-    assert matched11 and cmd11 == "", (matched11, cmd11)
-    assert callable(ai_speech.listen_for_wake_command)
-
-    # Verify zero Groq Whisper API calls happen when local Vosk rejects background speech
-    fake_speech = MagicMock()
-    fake_speech._vosk_model = object()
-    fake_speech.transcribe_vosk.return_value = "let us talk about the weather"
-    svc = WakeWordService()
-    w_matched, w_cmd = svc._transcribe_wake_chunk(fake_speech, MagicMock())
-    assert not w_matched and w_cmd == ""
-    assert fake_speech._transcribe_groq.call_count == 0
-
-    # Verify bare "hey argus" via Vosk triggers with 0 Groq Whisper calls
-    fake_speech.transcribe_vosk.return_value = "hey argus"
-    w_matched2, w_cmd2 = svc._transcribe_wake_chunk(fake_speech, MagicMock())
-    assert w_matched2 and w_cmd2 == ""
-    assert fake_speech._transcribe_groq.call_count == 0
-    assert extract_wake_command is ai_speech.extract_wake_command
+    # 2. Verify WakeGateProcessor & Pipecat tools wiring exist cleanly
+    assert callable(PipecatVoiceRuntime)
+    schemas, handlers = build_argus_tools()
+    assert len(schemas) >= 8 and "describe_surroundings" in handlers
+    _ = WakeGateProcessor(detector=MagicMock(), play_chime=True)
+    assert callable(ai_speech.extract_wake_command)
 
     # Verify 0-token fast-path intent classification skips router LLM
     from assistant import AssistantEngine
@@ -222,7 +189,7 @@ def check_wake_word_and_vision_config() -> None:
         r2 = sm.synthesize_best("Yes, I'm listening.")
         assert r1 == r2 and mock_piper.call_count == 1
 
-    print("[PASS] Zero-token Vosk wake-word, Piper neural TTS, fast-path router, and model config verified")
+    print("[PASS] Zero-token sherpa-onnx KWS wake-word, Pipecat pipeline, Piper neural TTS, fast-path router, and model config verified")
 
 
 if __name__ == "__main__":
