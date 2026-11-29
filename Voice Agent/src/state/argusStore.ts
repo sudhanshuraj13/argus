@@ -39,7 +39,7 @@ export const useArgusStore = create<ArgusStore>((set) => ({
   approvals: [],
   notifications: [],
   isListening: false,
-  isWakeWordArmed: true,
+  isWakeWordArmed: false,
   sidebarOpen: false,
   settings: DEFAULT_PROVIDER_SETTINGS,
   setListening: (value) => set({ isListening: value }),

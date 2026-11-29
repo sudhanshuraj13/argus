@@ -1,13 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef } from "react"
+import { useCallback, useEffect, useMemo } from "react"
 import { DomBrowserRuntime } from "~/automation/browser/DomRuntime"
 import { ArgusController } from "~/orchestration/ArgusController"
 import { ProviderSettingsStore } from "~/settings/ProviderSettings"
 import { requireApiKeys } from "~/settings/requireApiKeys"
 import { useArgusStore } from "~/state/argusStore"
 import type { TaskState } from "~/types/automation"
-import { VoiceInput } from "~/voice/speech/VoiceInput"
 import { VoiceOutput } from "~/voice/speech/VoiceOutput"
-import { WakeWordEngine } from "~/voice/wakeword/WakeWordEngine"
 import { ApprovalModal } from "./approvals/ApprovalModal"
 import { Notifications } from "./components/Notifications"
 
@@ -20,7 +18,6 @@ export function ArgusApp() {
   const controller = useMemo(() => new ArgusController(() => runtime.getActivePage()), [runtime])
   const settingsStore = useMemo(() => new ProviderSettingsStore(), [])
   const voiceOutput = useMemo(() => new VoiceOutput(), [])
-  const voiceInputRef = useRef<VoiceInput | null>(null)
 
   const submitCommand = useCallback(async (command: string) => {
     try {
@@ -81,94 +78,12 @@ export function ArgusApp() {
   }, [submitCommand])
 
   const toggleListening = () => {
-    if (store.isListening) {
-      voiceInputRef.current?.stop()
-      voiceInputRef.current = null
-      store.setListening(false)
-      return
-    }
-
-    const input = new VoiceInput({
-      onTranscript: (transcript, isFinal) => {
-        if (!isFinal) return
-
-        const command = transcript.trim()
-        if (command) {
-          const state = useArgusStore.getState()
-          
-          if (state.approvals.length > 0) {
-            const activeApproval = state.approvals[0]
-            const isApprove = /^(approve|okay|ok|proceed|yes|go ahead|do it|confirm|sure)$/i.test(command)
-            const isReject = /^(reject|cancel|no|stop|abort|don't)$/i.test(command)
-
-            if (activeApproval && isApprove) {
-              state.resolveApproval(activeApproval.id)
-              state.notify({ type: "success", message: "Action approved via voice." })
-            } else if (activeApproval && isReject) {
-              state.resolveApproval(activeApproval.id)
-              state.setStatus("blocked")
-              state.notify({ type: "warning", message: "Action rejected via voice." })
-            } else {
-              state.notify({ type: "warning", message: `Awaiting approval. Say "approve" or "reject".` })
-            }
-          } else {
-            void submitCommand(command)
-          }
-
-          voiceInputRef.current?.stop()
-          voiceInputRef.current = null
-          store.setListening(false)
-        }
-      },
-      onError: (message) => {
-        store.notify({ type: "error", message })
-        voiceInputRef.current = null
-        store.setListening(false)
-      },
-      onEnd: () => {
-        voiceInputRef.current = null
-        store.setListening(false)
-      }
+    store.setListening(false)
+    store.notify({
+      type: "info",
+      message: "Browser mic is disabled so your Raspberry Pi glasses handle 'Hey ARGUS' without conflict."
     })
-
-    voiceInputRef.current = input
-    if (input.start()) {
-      store.setListening(true)
-    } else {
-      voiceInputRef.current = null
-    }
   }
-
-  // Continuous Wake Word Listener
-  useEffect(() => {
-    if (!store.isWakeWordArmed || store.isListening) {
-      return
-    }
-
-    const engine = new WakeWordEngine(
-      (command) => {
-        voiceOutput.speak("Yes?")
-        if (command) {
-          void submitCommand(command)
-        } else {
-          // They just said "hey argus", trigger active listening so they can speak the command
-          toggleListening()
-        }
-      },
-      (running) => {
-        // We could update a small UI indicator here if needed
-      },
-      (message) => {
-        store.notify({ type: "warning", message })
-      }
-    )
-
-    engine.start()
-
-    return () => {
-      engine.stop()
-    }
-  }, [store.isWakeWordArmed, store.isListening])
 
   return (
     <>
