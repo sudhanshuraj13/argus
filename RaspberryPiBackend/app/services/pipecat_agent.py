@@ -306,6 +306,7 @@ class PipecatVoiceRuntime:
             api_key=self._groq_api_key,
             settings=GroqLLMService.Settings(
                 model=ai_config.GROQ_TEXT_MODEL,
+                system_instruction=self._system_prompt,
                 temperature=0.4,
             ),
         )
@@ -319,13 +320,16 @@ class PipecatVoiceRuntime:
             ToolsSchema(standard_tools=self._tools) if self._tools else []
         )
         context_kwargs: dict[str, Any] = {
-            "messages": [{"role": "system", "content": self._system_prompt}],
+            "messages": [],
         }
         if self._tools:
             context_kwargs["tools"] = tools_schema
         self.context = LLMContext(**context_kwargs)
 
-        user_params = LLMUserAggregatorParams(user_turn_stop_timeout=4.0)
+        user_params = LLMUserAggregatorParams(
+            user_turn_stop_timeout=8.0,
+            empty_user_turn=None,
+        )
         context_pair = LLMContextAggregatorPair(self.context, user_params=user_params)
 
         stages: list[FrameProcessor] = [audio_in, self.wake_gate]
