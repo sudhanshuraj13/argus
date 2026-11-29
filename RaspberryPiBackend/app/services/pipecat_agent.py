@@ -360,15 +360,18 @@ class PipecatVoiceRuntime:
     async def run(self) -> None:
         """Run the assembled pipeline until stopped or cancelled."""
         self._loop = asyncio.get_running_loop()
-        if self.task is None:
-            self.build_task()
-        assert self.task is not None
-        self._runner = WorkerRunner(handle_sigint=False)
-        await self._runner.add_workers(self.task)
-        print("[PIPECAT] Voice pipeline live — listening for 'Hey ARGUS' (0 API tokens while idle)")
-        await self._runner.run()
+        try:
+            if self.task is None:
+                self.build_task()
+            assert self.task is not None
+            self._runner = WorkerRunner(handle_sigint=False)
+            await self._runner.add_workers(self.task)
+            print("[PIPECAT] Voice pipeline live — listening for 'Hey ARGUS' (0 API tokens while idle)")
+            await self._runner.run()
+        finally:
+            self._loop = None
 
-    def start_background(self) -> None:
+    def start_background(self, on_exit: Callable[[], None] | None = None) -> None:
         """Start the Pipecat pipeline on a dedicated daemon thread."""
         if self._thread and self._thread.is_alive():
             return
@@ -380,6 +383,12 @@ class PipecatVoiceRuntime:
             except Exception as exc:
                 if not self._stop_requested:
                     print(f"[PIPECAT] Runtime exited with error: {exc}")
+            finally:
+                if on_exit is not None:
+                    try:
+                        on_exit()
+                    except Exception:
+                        pass
 
         self._thread = threading.Thread(target=_worker, daemon=True, name="argus-pipecat")
         self._thread.start()
@@ -396,7 +405,7 @@ class PipecatVoiceRuntime:
 
     def speak_text_threadsafe(self, text: str, interrupt: bool = False) -> bool:
         """Submit direct TTS speech from synchronous FastAPI handlers or sensor threads."""
-        if self._loop is None or self.task is None or self._loop.is_closed():
+        if not self.is_running or self._loop is None or self.task is None or self._loop.is_closed():
             return False
         fut = asyncio.run_coroutine_threadsafe(self.speak_text(text, interrupt=interrupt), self._loop)
         fut.result(timeout=15.0)

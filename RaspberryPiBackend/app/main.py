@@ -37,10 +37,16 @@ async def _lifespan(app: FastAPI):
                 memory=ai_assistant.memory_manager,
             )
             runtime = PipecatVoiceRuntime(tools=schemas, tool_handlers=handlers)
-            runtime.start_background()
+
+            def _detach_pipecat() -> None:
+                voice_engine.set_pipeline_speaker(None)
+                ai_assistant.set_pipecat_runtime(None)
+                app.state.pipecat_runtime = None
+
             app.state.pipecat_runtime = runtime
             ai_assistant.set_pipecat_runtime(runtime)
             voice_engine.set_pipeline_speaker(runtime.speak_text_threadsafe)
+            runtime.start_background(on_exit=_detach_pipecat)
         except Exception as exc:
             print(f"[PIPECAT] Startup skipped cleanly: {exc}")
 

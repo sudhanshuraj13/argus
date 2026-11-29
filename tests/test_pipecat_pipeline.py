@@ -235,3 +235,29 @@ def test_voice_engine_delegates_to_registered_pipeline_speaker() -> None:
         engine.set_pipeline_speaker(None)
 
     assert spoken == ["Careful, step down ahead."]
+
+
+def test_voice_engine_falls_back_when_pipeline_speaker_returns_false(monkeypatch) -> None:
+    import speech as ai_speech
+    from app.services.voice import VoiceEngine
+
+    engine = VoiceEngine()
+    engine.enabled = True
+    fake_mgr = MagicMock()
+    fake_mgr.synthesize_best.return_value = (b"RIFF_FAKE_WAV", ".wav")
+    played: list[tuple[bytes, str]] = []
+
+    monkeypatch.setattr(engine, "_get_speech_manager", lambda: fake_mgr)
+    monkeypatch.setattr(
+        ai_speech,
+        "play_audio_bytes",
+        lambda b, suffix=".wav", volume=100: played.append((b, suffix)) or True,
+    )
+
+    engine.set_pipeline_speaker(lambda _text: False)
+    try:
+        engine.speak("This is a 100 rupee note.")
+    finally:
+        engine.set_pipeline_speaker(None)
+
+    assert played == [(b"RIFF_FAKE_WAV", ".wav")]

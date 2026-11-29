@@ -60,12 +60,13 @@ class VoiceEngine:
                 print(f"[VOICE] {text}")
             return
 
+        print(f"[VOICE] {text}")
         with self._lock:
             pipeline_cb = self._pipeline_speaker
         if pipeline_cb is not None:
             try:
-                pipeline_cb(text)
-                return
+                if pipeline_cb(text) is not False:
+                    return
             except Exception as exc:
                 print(f"[VOICE] Pipecat speaker fallback notice: {exc}")
 
