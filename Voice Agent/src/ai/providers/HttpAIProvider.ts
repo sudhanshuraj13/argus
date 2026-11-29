@@ -19,18 +19,24 @@ export class HttpAIProvider implements AIProvider {
   }
 
   async complete(messages: AIMessage[]): Promise<string> {
+    let raw = ""
     switch (this.name) {
       case "openai":
-        return this.completeOpenAI("https://api.openai.com/v1/chat/completions", messages)
+        raw = await this.completeOpenAI("https://api.openai.com/v1/chat/completions", messages)
+        break
       case "groq":
-        return this.completeOpenAI("https://api.groq.com/openai/v1/chat/completions", messages)
+        raw = await this.completeOpenAI("https://api.groq.com/openai/v1/chat/completions", messages)
+        break
       case "claude":
-        return this.completeClaude(messages)
+        raw = await this.completeClaude(messages)
+        break
       case "gemini":
-        return this.completeGemini(messages)
+        raw = await this.completeGemini(messages)
+        break
       default:
         throw new Error("No API keys added.")
     }
+    return stripThinkingTags(raw)
   }
 
   private async completeOpenAI(endpoint: string, messages: AIMessage[]): Promise<string> {
@@ -120,4 +126,11 @@ async function parseJsonResponse(response: Response, label: string): Promise<unk
 
     return {}
   }
+}
+
+export function stripThinkingTags(text: string): string {
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/<think>[\s\S]*/gi, "")
+    .trim()
 }

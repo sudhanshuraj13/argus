@@ -20,7 +20,7 @@ export function matchSitePlaybook(rawCommand: string): ParsedPlaybook | null {
   const cmd = (rawCommand || "").trim()
   const lower = cmd.toLowerCase()
 
-  if (/^(what('?s| is) on (this|the) (page|screen)|read (this |the )?(page|screen|webpage))/.test(lower)) {
+  if (/^(what('?s| is) on (this|the|my) (page|screen)|read (this |the |my )?(page|screen|webpage)|summarize (this |the |my )?(page|screen))/.test(lower)) {
     return { kind: "read_page", query: cmd }
   }
 

@@ -1,8 +1,9 @@
+import asyncio
 import collections
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from app.core.models import (
     VoiceCommandPayload,
@@ -20,6 +21,54 @@ router = APIRouter()
 # In-memory store for voice agent tasks
 tasks: dict[str, dict[str, Any]] = {}
 pending_queue: collections.deque[str] = collections.deque()
+ws_clients: set[WebSocket] = set()
+
+
+async def _push_task_to_ws(task_data: dict[str, Any]) -> bool:
+    if not ws_clients:
+        return False
+    dead: list[WebSocket] = []
+    delivered = False
+    for ws in list(ws_clients):
+        try:
+            await ws.send_json({"type": "task", "task": task_data})
+            delivered = True
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        ws_clients.discard(ws)
+    if delivered:
+        task_data["status"] = "in_progress"
+    return delivered
+
+
+def enqueue_browser_command(command: str) -> dict[str, Any]:
+    task_id = str(uuid.uuid4())
+    task_data: dict[str, Any] = {
+        "task_id": task_id,
+        "command": command,
+        "status": "pending",
+        "result": None,
+        "error": None,
+    }
+    tasks[task_id] = task_data
+    pending_queue.append(task_id)
+
+    try:
+        loop = asyncio.get_running_loop()
+        if ws_clients:
+            async def _dispatch():
+                delivered = await _push_task_to_ws(task_data)
+                if delivered and task_id in pending_queue:
+                    try:
+                        pending_queue.remove(task_id)
+                    except ValueError:
+                        pass
+            loop.create_task(_dispatch())
+    except RuntimeError:
+        pass
+
+    return task_data
 
 
 @router.post("/voice/transcribe")
@@ -102,22 +151,21 @@ async def transcribe_voice(request: Request):
 
 @router.post("/voice/command", response_model=VoiceTaskResponse)
 async def submit_voice_command(payload: VoiceCommandPayload):
-    task_id = str(uuid.uuid4())
-    task_data = {
-        "task_id": task_id,
-        "command": payload.command,
-        "status": "pending",
-        "result": None,
-        "error": None,
-    }
-    tasks[task_id] = task_data
-    pending_queue.append(task_id)
+    task_data = enqueue_browser_command(payload.command)
+    task_id = task_data["task_id"]
+    if ws_clients:
+        delivered = await _push_task_to_ws(task_data)
+        if delivered and task_id in pending_queue:
+            try:
+                pending_queue.remove(task_id)
+            except ValueError:
+                pass
 
     print(f"[VOICE ROUTER] Queued new command [{task_id}]: {payload.command}")
     return VoiceTaskResponse(
         ok=True,
         task_id=task_id,
-        status="pending",
+        status=task_data["status"],
         command=payload.command,
         message="Command enqueued for Voice Agent Chrome extension",
     )
@@ -238,3 +286,46 @@ async def get_task_status(task_id: str):
         result=task["result"],
         error=task["error"],
     )
+
+
+@router.websocket("/voice/ws")
+async def voice_websocket(websocket: WebSocket):
+    await websocket.accept()
+    ws_clients.add(websocket)
+    try:
+        while pending_queue:
+            next_id = pending_queue.popleft()
+            next_task = tasks.get(next_id)
+            if next_task:
+                next_task["status"] = "in_progress"
+                await websocket.send_json({"type": "task", "task": next_task})
+
+        while True:
+            payload = await websocket.receive_json()
+            msg_type = payload.get("type")
+            if msg_type == "ping":
+                await websocket.send_json({"type": "pong"})
+            elif msg_type == "progress":
+                task = tasks.get(payload.get("task_id", ""))
+                if task and payload.get("step"):
+                    task.setdefault("steps", []).append(payload["step"])
+                    task["latest_step"] = payload["step"]
+                    if payload.get("speak"):
+                        voice_engine.speak(payload["step"])
+            elif msg_type == "result":
+                task = tasks.get(payload.get("task_id", ""))
+                if task:
+                    ok = payload.get("ok", True)
+                    if ok:
+                        task["status"] = "completed"
+                        task["result"] = payload.get("result") or "Done."
+                        task["error"] = None
+                        voice_engine.speak(task["result"])
+                    else:
+                        task["status"] = "failed"
+                        task["error"] = payload.get("error") or "Unknown error"
+                        voice_engine.speak(f"Sorry, I couldn't finish that: {task['error']}")
+    except WebSocketDisconnect:
+        pass
+    finally:
+        ws_clients.discard(websocket)

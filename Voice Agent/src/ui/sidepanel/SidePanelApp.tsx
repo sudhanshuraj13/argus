@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
 import { ArgusController } from "~/orchestration/ArgusController"
+import { PI_STATUS_STORAGE_KEY, type PiConnectionState } from "~/services/BackendBridge"
 import { ProviderSettingsStore } from "~/settings/ProviderSettings"
 import { requireApiKeys } from "~/settings/requireApiKeys"
 import { useArgusStore } from "~/state/argusStore"
@@ -17,11 +18,28 @@ export function SidePanelApp() {
   const settingsStore = useMemo(() => new ProviderSettingsStore(), [])
   const [view, setView] = useState<"main" | "settings">("main")
   const [commandInput, setCommandInput] = useState("")
+  const [piStatus, setPiStatus] = useState<PiConnectionState>("disconnected")
   const logsEndRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     void settingsStore.load().then(store.setSettings)
   }, [settingsStore, store.setSettings])
+
+  useEffect(() => {
+    if (!globalThis.chrome?.storage?.local) return
+    void chrome.storage.local.get(PI_STATUS_STORAGE_KEY).then((res) => {
+      const val = res[PI_STATUS_STORAGE_KEY] as { state?: PiConnectionState } | undefined
+      if (val?.state) setPiStatus(val.state)
+    })
+    const onChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area === "local" && changes[PI_STATUS_STORAGE_KEY]?.newValue) {
+        const next = changes[PI_STATUS_STORAGE_KEY].newValue as { state?: PiConnectionState }
+        if (next.state) setPiStatus(next.state)
+      }
+    }
+    chrome.storage.onChanged.addListener(onChanged)
+    return () => chrome.storage.onChanged.removeListener(onChanged)
+  }, [])
 
   // Auto-scroll logs
   useEffect(() => {
@@ -91,14 +109,59 @@ export function SidePanelApp() {
             <p style={subtitleStyle}>{statusInfo.label}</p>
           </div>
         </div>
-        <button
-          type="button"
-          style={headerBtnStyle}
-          onClick={() => setView(view === "settings" ? "main" : "settings")}
-          title={view === "settings" ? "Back" : "Settings"}
-        >
-          {view === "settings" ? "←" : "⚙"}
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              padding: "3px 8px",
+              borderRadius: 999,
+              fontSize: 10,
+              fontWeight: 600,
+              background:
+                piStatus === "connected"
+                  ? "rgba(16, 185, 129, 0.14)"
+                  : piStatus === "connecting"
+                    ? "rgba(245, 158, 11, 0.14)"
+                    : "rgba(244, 63, 94, 0.14)",
+              color:
+                piStatus === "connected"
+                  ? "#34d399"
+                  : piStatus === "connecting"
+                    ? "#fbbf24"
+                    : "#fb7185"
+            }}
+            title={`Raspberry Pi WebSocket: ${piStatus}`}
+          >
+            <span
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: "50%",
+                background:
+                  piStatus === "connected"
+                    ? "#10b981"
+                    : piStatus === "connecting"
+                      ? "#f59e0b"
+                      : "#f43f5e"
+              }}
+            />
+            {piStatus === "connected"
+              ? "Pi Connected"
+              : piStatus === "connecting"
+                ? "Connecting"
+                : "Pi Offline"}
+          </span>
+          <button
+            type="button"
+            style={headerBtnStyle}
+            onClick={() => setView(view === "settings" ? "main" : "settings")}
+            title={view === "settings" ? "Back" : "Settings"}
+          >
+            {view === "settings" ? "←" : "⚙"}
+          </button>
+        </div>
       </header>
 
       {/* ─── Status Bar ────────────────────────────────────────── */}

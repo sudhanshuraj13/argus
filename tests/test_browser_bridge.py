@@ -135,3 +135,38 @@ def test_pipecat_tools_include_browser_confirmation_and_status() -> None:
     asyncio.run(run())
     assert voice_router.tasks["t-confirm"]["confirmation_approved"] is True
     assert "confirmed" in str(captured[0]["result"]).lower()
+
+
+def test_voice_websocket_pushes_queued_commands_and_accepts_results(monkeypatch) -> None:
+    from app import main as app_main
+    from app.core.config import settings
+    from app.routers import voice as voice_router
+
+    monkeypatch.setenv("ARGUS_PIPECAT_ENABLED", "0")
+    safe_settings = replace(settings, wake_word_enabled=False, tts_enabled=False)
+    monkeypatch.setattr(app_main, "settings", safe_settings)
+
+    voice_router.tasks.clear()
+    voice_router.pending_queue.clear()
+
+    with TestClient(app_main.app) as client:
+        with client.websocket_connect("/voice/ws") as ws:
+            ws.send_json({"type": "ping"})
+            pong = ws.receive_json()
+            assert pong["type"] == "pong"
+
+            resp = client.post("/voice/command", json={"command": "open YouTube"})
+            assert resp.status_code == 200
+            task_id = resp.json()["task_id"]
+
+            pushed = ws.receive_json()
+            assert pushed["type"] == "task"
+            assert pushed["task"]["task_id"] == task_id
+            assert pushed["task"]["command"] == "open YouTube"
+
+            ws.send_json({"type": "result", "task_id": task_id, "ok": True, "result": "Opened YouTube."})
+
+        status_resp = client.get(f"/voice/status/{task_id}")
+        assert status_resp.status_code == 200
+        assert status_resp.json()["status"] == "completed"
+        assert status_resp.json()["result"] == "Opened YouTube."

@@ -72,18 +72,10 @@ world_state = _get_shared_world_state()
 
 
 def _default_browser_callback(command: str) -> str:
-    """Queue a Chrome Voice Agent task into the backend pending queue."""
-    from app.routers.voice import pending_queue, tasks
+    """Queue a Chrome Voice Agent task and push over WebSocket if connected."""
+    from app.routers.voice import enqueue_browser_command
 
-    task_id = str(uuid.uuid4())
-    tasks[task_id] = {
-        "task_id": task_id,
-        "command": command,
-        "status": "pending",
-        "result": None,
-        "error": None,
-    }
-    pending_queue.append(task_id)
+    enqueue_browser_command(command)
     return f"Queued browser command: {command}"
 
 
@@ -320,11 +312,11 @@ def build_argus_tools(
         ),
         FunctionSchema(
             name="run_browser_command",
-            description="Send a natural web browsing, Google search, or YouTube playback command to the connected Chrome Voice Agent.",
+            description="Send a Chrome browser command to the user's connected PC Chrome extension: open websites, play music/videos on YouTube, search/order on Amazon or Flipkart, compose/send Gmail, or read/summarize what is currently on the user's browser screen/page.",
             properties={
                 "command": {
                     "type": "string",
-                    "description": "Natural browser instruction such as 'open youtube' or 'search weather in Delhi'.",
+                    "description": "Natural browser instruction such as 'play Daddy Cool on YouTube', 'order Colgate toothpaste on Amazon', or 'read this page'.",
                 }
             },
             required=["command"],

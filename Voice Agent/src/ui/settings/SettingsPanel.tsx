@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
+import { BackendBridge } from "~/services/BackendBridge"
 import { ProviderSettingsStore, type ArgusProviderSettings, type PrimaryAIProvider } from "~/settings/ProviderSettings"
 import { getDefaultModel, getProviderOption, PROVIDER_OPTIONS } from "~/settings/providerCatalog"
 import { useArgusStore } from "~/state/argusStore"
@@ -8,8 +9,20 @@ export function SettingsPanel() {
   const setSettings = useArgusStore((state) => state.setSettings)
   const notify = useArgusStore((state) => state.notify)
   const [isSaving, setIsSaving] = useState(false)
+  const [testState, setTestState] = useState<"idle" | "testing" | "ok" | "fail">("idle")
   const store = useMemo(() => new ProviderSettingsStore(), [])
   const selectedProvider = getProviderOption(settings.primaryProvider)
+
+  const testPiConnection = async () => {
+    setTestState("testing")
+    const bridge = new BackendBridge(settings.backendUrl)
+    const ok = await bridge.testConnection(settings.backendUrl)
+    setTestState(ok ? "ok" : "fail")
+    notify({
+      type: ok ? "success" : "error",
+      message: ok ? "Connected to ARGUS Pi backend" : "Cannot reach ARGUS Pi backend"
+    })
+  }
 
   useEffect(() => {
     void store.load().then(setSettings)
@@ -83,22 +96,44 @@ export function SettingsPanel() {
           />
         ) : null}
 
+        <div className="rounded-md border border-argus-line px-3 py-2.5">
+          <label className="block text-xs font-medium text-gray-600" htmlFor="argus-backend-url">
+            ARGUS Pi Backend URL
+          </label>
+          <div className="mt-1 flex gap-2">
+            <input
+              id="argus-backend-url"
+              type="url"
+              className="min-w-0 flex-1 rounded-md border border-argus-line bg-white px-3 py-2 text-sm text-black"
+              placeholder="http://10.136.50.146:8000"
+              value={settings.backendUrl ?? "http://127.0.0.1:8000"}
+              onChange={(event) => {
+                setTestState("idle")
+                update({ backendUrl: event.target.value })
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => void testPiConnection()}
+              disabled={testState === "testing"}
+              className="shrink-0 rounded-md border border-argus-line bg-white px-3 py-2 text-xs font-medium text-black hover:bg-gray-100"
+            >
+              {testState === "testing" ? "Testing..." : "Test"}
+            </button>
+          </div>
+          {testState === "ok" && (
+            <p className="mt-1.5 text-xs font-medium text-emerald-500">Pi Connected (/health OK)</p>
+          )}
+          {testState === "fail" && (
+            <p className="mt-1.5 text-xs font-medium text-rose-500">
+              Cannot reach Pi. Check IP, port 8000, and same Wi-Fi/hotspot.
+            </p>
+          )}
+        </div>
+
         <details className="rounded-md border border-argus-line px-3 py-2">
           <summary className="cursor-pointer text-sm font-medium">Automation API keys</summary>
           <div className="mt-3 space-y-3">
-            <div>
-              <label className="block text-xs font-medium text-gray-600" htmlFor="argus-backend-url">
-                ARGUS Pi Backend URL
-              </label>
-              <input
-                id="argus-backend-url"
-                type="url"
-                className="mt-1 w-full rounded-md border border-argus-line bg-white px-3 py-2 text-sm text-black"
-                placeholder="http://10.136.50.146:8000"
-                value={settings.backendUrl ?? "http://127.0.0.1:8000"}
-                onChange={(event) => update({ backendUrl: event.target.value })}
-              />
-            </div>
             <SecretInput label="AgentQL API key" value={settings.agentqlApiKey} onChange={(agentqlApiKey) => update({ agentqlApiKey })} />
             <SecretInput label="TinyFish API key" value={settings.tinyfishApiKey} onChange={(tinyfishApiKey) => update({ tinyfishApiKey })} />
           </div>
