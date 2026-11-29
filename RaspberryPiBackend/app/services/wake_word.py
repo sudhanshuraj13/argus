@@ -112,7 +112,7 @@ class WakeWordService:
                 with ai_assistant._trigger_lock:
                     if not command:
                         ai_assistant._speak_response("Yes, I'm listening.")
-                        time.sleep(0.2)
+                        time.sleep(0.08)
                         follow_up, err = speech_mgr.listen()
                         if err or not follow_up:
                             ai_assistant._speak_response("Sorry, I didn't catch that. Just say Hey Argus whenever you're ready.")
@@ -124,7 +124,7 @@ class WakeWordService:
                     process_voice_command(command)
 
                 # Short cooldown so speaker playback does not re-trigger mic
-                time.sleep(0.4)
+                time.sleep(0.25)
 
             except OSError as exc:
                 speech_mgr.clear_mic_cache()

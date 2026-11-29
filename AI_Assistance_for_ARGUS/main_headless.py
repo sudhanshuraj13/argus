@@ -391,7 +391,7 @@ def main():
                 with interaction_lock:
                     if not command:
                         speak(speech, "Yes, I'm listening.")
-                        time.sleep(0.2)
+                        time.sleep(0.08)
                         follow_up, err = speech.listen()
                         if err or not follow_up:
                             speak(speech, "Sorry, I didn't catch that. Just say Hey Argus whenever you're ready.")
@@ -402,7 +402,7 @@ def main():
                     response, intent, _extra, *metrics = assistant.process(command)
                     print(f"  ✅ Intent: {intent} | 💬 Response: {response}")
                     speak(speech, response)
-                time.sleep(0.4)
+                time.sleep(0.25)
             except OSError as exc:
                 speech.clear_mic_cache()
                 if not no_mic_logged:

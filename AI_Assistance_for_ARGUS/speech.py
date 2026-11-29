@@ -34,14 +34,17 @@ from config import (
     WAKE_WORD_ENGINE, VOSK_MODEL_DIR, VOSK_MODEL_NAME, PIPER_MODEL_DIR, PIPER_VOICE_MODEL,
 )
 
-# Matches "hey argus" plus common Whisper/Vosk phonetic variants
-_WAKE_EXACT = r"(?:argus|agus|argo|arghus|arkus|argos|arcus|argas|aargus|orgus)"
+# Matches "hey argus" plus common Whisper/Vosk Indian-English phonetic variants
+_WAKE_EXACT = (
+    r"(?:argus|agus|argo|arghus|arkus|argos|arcus|argas|aargus|orgus|argust|"
+    r"(?:you\s+)?(?:are|r|our|your)\s+gust)"
+)
 _WAKE_WORDS = (
-    rf"(?:{_WAKE_EXACT}|august|argues|argue|are\s+gus|our\s+gus|"
-    r"our\s+guess|are\s+guess|i\s+guess|a\s+guess|are\s+gas|or\s+gus)"
+    rf"(?:{_WAKE_EXACT}|august|augustus|argues|argue|are\s+gus|our\s+gus|"
+    r"our\s+guess|are\s+guess|i\s+guess|a\s+guess|are\s+gas|or\s+gus|(?:or|a)\s+gust)"
 )
 _WAKE_PATTERN = re.compile(
-    rf"^\s*(?:hey|hi|he|ok|okay|yo|hello|a)\s*[,.!?;:\-]?\s*{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
+    rf"^\s*(?:(?:you|hey|hi|he|ok|okay|yo|hello|a)\s*[,.!?;:\-]?\s*)+{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
     re.IGNORECASE,
 )
 _BARE_WAKE_PATTERN = re.compile(
@@ -64,7 +67,7 @@ def extract_wake_command(transcript: str) -> Tuple[bool, str]:
 
     # Also allow wake phrase appearing after leading noise/words
     inline = re.search(
-        rf"\b(?:hey|hi|he|ok|okay)\s+{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
+        rf"\b(?:hey|hi|he|ok|okay|you)\s+{_WAKE_WORDS}\b[,.!?;:\-\s]*(.*)$",
         clean,
         re.IGNORECASE,
     ) or re.search(
@@ -152,12 +155,34 @@ def listen_for_wake_command(
 
         rec = KaldiRecognizer(vosk_model, 16000)
         with _open_mic_stream(mic_idx) as source:
-            chunk_frames = max(1024, int(source.SAMPLE_RATE * 0.2))
+            chunk_frames = max(1024, int(source.SAMPLE_RATE * 0.16))
             need_convert = (source.SAMPLE_RATE != 16000) or (source.SAMPLE_WIDTH != 2)
             pcm_chunks = []
+            recent_texts = []  # Rolling (ts, text) window so 'hey' + 'you are gust' merge across splits
             wake_seen_at = 0.0
             last_partial = ""
             last_partial_change = 0.0
+
+            def _combine_window(extra: str = "") -> str:
+                cutoff = time.monotonic() - 3.0
+                parts = [t for ts, t in recent_texts if ts >= cutoff and t]
+                if extra:
+                    parts.append(extra)
+                return " ".join(parts).strip()
+
+            def _finish_wake(candidate_text: str) -> Tuple[bool, str]:
+                matched, cmd = extract_wake_command(candidate_text)
+                if not matched:
+                    return False, ""
+                if cmd and len(cmd.split()) >= 2 and mode != "local" and getattr(speech_mgr, "groq_client", None):
+                    groq_text = speech_mgr._transcribe_groq(
+                        sr.AudioData(b"".join(pcm_chunks), 16000, 2)
+                    )
+                    if groq_text:
+                        gm, gc = extract_wake_command(groq_text)
+                        if gm and gc:
+                            return True, gc
+                return True, cmd
 
             while not stop_event.is_set() and not is_busy_fn():
                 raw = source.stream.read(chunk_frames)
@@ -171,54 +196,58 @@ def listen_for_wake_command(
                     else raw
                 )
                 pcm_chunks.append(pcm16)
-                if len(pcm_chunks) > 30:
+                if len(pcm_chunks) > 38:
                     pcm_chunks.pop(0)
 
                 done = rec.AcceptWaveform(pcm16)
                 now = time.monotonic()
+                recent_texts = [(ts, t) for ts, t in recent_texts if (now - ts) <= 3.0]
 
                 if wake_seen_at:
                     partial = str(json.loads(rec.PartialResult() or "{}").get("partial", "")).strip()
-                    if partial and partial != last_partial:
+                    if done:
+                        res_text = str(json.loads(rec.Result() or "{}").get("text", "")).strip()
+                        if res_text:
+                            print(f"[WAKE WORD] Vosk heard: {res_text!r}")
+                            recent_texts.append((now, res_text))
+                            last_partial_change = now
+                    elif partial and partial != last_partial:
                         last_partial = partial
                         last_partial_change = now
-                    if done or (now - last_partial_change) >= 0.75 or (now - wake_seen_at) >= 3.5:
-                        final_text = str(json.loads(rec.FinalResult() or "{}").get("text", "")).strip() or last_partial
-                        if final_text:
-                            print(f"[WAKE WORD] Vosk heard: {final_text!r}")
-                        matched, cmd = extract_wake_command(final_text)
-                        if matched:
-                            if cmd and len(cmd.split()) >= 2 and mode != "local" and getattr(speech_mgr, "groq_client", None):
-                                groq_text = speech_mgr._transcribe_groq(
-                                    sr.AudioData(b"".join(pcm_chunks), 16000, 2)
-                                )
-                                if groq_text:
-                                    gm, gc = extract_wake_command(groq_text)
-                                    if gm and gc:
-                                        return True, gc
-                            return True, cmd
+
+                    if (now - last_partial_change) >= 0.45 or (now - wake_seen_at) >= 2.2:
+                        tail_extra = "" if done else str(json.loads(rec.FinalResult() or "{}").get("text", "")).strip() or last_partial
+                        combined = _combine_window(tail_extra)
+                        res_ok, res_cmd = _finish_wake(combined)
+                        if res_ok:
+                            return True, res_cmd
                         wake_seen_at = 0.0
                         last_partial = ""
-                        pcm_chunks.clear()
                     continue
 
                 if done:
                     text = str(json.loads(rec.Result() or "{}").get("text", "")).strip()
-                    pcm_chunks.clear()
                     if text:
                         print(f"[WAKE WORD] Vosk heard: {text!r}")
-                        matched, cmd = extract_wake_command(text)
+                        recent_texts.append((now, text))
+                        combined = _combine_window()
+                        matched, cmd = extract_wake_command(combined)
                         if matched:
-                            return True, cmd
+                            if cmd and len(cmd.split()) >= 2:
+                                return _finish_wake(combined)
+                            wake_seen_at = now
+                            last_partial_change = now
+                            last_partial = ""
+                    else:
+                        if not recent_texts and len(pcm_chunks) > 8:
+                            pcm_chunks = pcm_chunks[-8:]
                 else:
                     partial = str(json.loads(rec.PartialResult() or "{}").get("partial", "")).strip()
                     if partial and partial != last_partial:
                         last_partial = partial
-                        if extract_wake_command(partial)[0]:
+                        if extract_wake_command(_combine_window(partial))[0]:
                             wake_seen_at = now
                             last_partial_change = now
-
-                # Check periodically if Vosk shouldn't hog stream after long idle
         return False, ""
 
     # Path B: Bounded SpeechRecognition fallback while Vosk downloads or in cloud mode
@@ -257,7 +286,7 @@ def _piper_voice_urls(voice_id: str) -> Tuple[str, str]:
     return f"{base}.onnx", f"{base}.onnx.json"
 
 
-def _prepend_wav_silence(wav_bytes: bytes, pad_ms: int = 150) -> bytes:
+def _prepend_wav_silence(wav_bytes: bytes, pad_ms: int = 60) -> bytes:
     """Prepend short silence so Bluetooth headsets wake cleanly without clipping the first word."""
     if not wav_bytes or pad_ms <= 0:
         return wav_bytes
@@ -359,8 +388,8 @@ class SpeechManager:
         # Audio sensitivity & noise tuning (disable upward drift so Bluetooth mics stay responsive)
         self.recognizer.energy_threshold = ENERGY_THRESHOLD
         self.recognizer.dynamic_energy_threshold = False
-        self.recognizer.pause_threshold = 0.85
-        self.recognizer.non_speaking_duration = 0.8
+        self.recognizer.pause_threshold = 0.55
+        self.recognizer.non_speaking_duration = 0.55
 
         # Initialize ultra-fast Groq Whisper client if key available (ponytail: reuse OpenAI client)
         self.groq_client = None
@@ -376,11 +405,12 @@ class SpeechManager:
         self._vosk_last_fail = 0.0
         self._vosk_downloading = False
 
-        # Shared lazy open-source Piper neural TTS state (offline human-like voice)
+        # Shared lazy open-source Piper neural TTS state (offline human-like voice) + phrase cache
         self._piper_lock = threading.Lock()
         self._piper_voice = None
         self._piper_last_fail = 0.0
         self._piper_downloading = False
+        self._tts_cache: dict[str, Tuple[bytes, str]] = {}
 
     # ── Speech-to-Text ───────────────────────────────────
 
@@ -564,6 +594,7 @@ class SpeechManager:
                 language="en",
                 prompt="ARGUS smart glasses voice commands: scene, currency, rupees, OCR, text, obstacle, objects, notes, time, date.",
                 temperature=0.0,
+                timeout=5.0,
             )
             elapsed = time.time() - t0
             transcript = res.text.strip()
@@ -585,9 +616,9 @@ class SpeechManager:
             mic_kwargs = {"device_index": mic_idx} if mic_idx is not None else {}
 
             with sr.Microphone(**mic_kwargs) as source:
-                # Calibrate briefly and clamp threshold so noise spikes cannot deafen follow-up speech
+                # Quick ambient noise check and threshold clamp so noise spikes cannot deafen speech
                 self.recognizer.dynamic_energy_threshold = False
-                self.recognizer.adjust_for_ambient_noise(source, duration=0.35)
+                self.recognizer.adjust_for_ambient_noise(source, duration=0.18)
                 self.recognizer.energy_threshold = max(60, min(self.recognizer.energy_threshold, 450))
 
                 audio = self.recognizer.listen(
@@ -641,7 +672,8 @@ class SpeechManager:
 
         def _worker():
             try:
-                self._get_piper_voice(allow_download=True)
+                if self._get_piper_voice(allow_download=True) is not None:
+                    self.synthesize_best("Yes, I'm listening.")
             finally:
                 self._piper_downloading = False
 
@@ -724,7 +756,7 @@ class SpeechManager:
                     voice.synthesize_wav(text, wav_file, syn_config=syn_cfg)
                 except ImportError:
                     voice.synthesize_wav(text, wav_file)
-            return _prepend_wav_silence(buf.getvalue(), pad_ms=150)
+            return _prepend_wav_silence(buf.getvalue(), pad_ms=60)
         except Exception as exc:
             print(f"[SpeechManager] Piper synthesis notice: {exc}")
             return None
@@ -732,26 +764,37 @@ class SpeechManager:
     def synthesize_best(self, text: str) -> Optional[Tuple[bytes, str]]:
         """
         Synthesize speech using the cleanest available neural TTS engine.
+        Caches frequent short prompts (e.g. 'Yes, I'm listening.') for 0ms reply latency.
         Returns (audio_bytes, file_extension) or None if all neural engines fail.
         """
         if not text or not text.strip():
             return None
 
+        clean_key = text.strip()
+        cached = self._tts_cache.get(clean_key)
+        if cached is not None:
+            return cached
+
         engine = TTS_ENGINE.lower().strip()
         if engine == "espeak":
             return None
 
+        result: Optional[Tuple[bytes, str]] = None
         if engine in {"auto", "piper"}:
             wav_bytes = self.synthesize_piper(text)
             if wav_bytes:
-                return wav_bytes, ".wav"
-            if engine == "piper":
+                result = (wav_bytes, ".wav")
+            elif engine == "piper":
                 return None
 
-        if engine in {"auto", "edge"}:
+        if result is None and engine in {"auto", "edge"}:
             mp3_bytes = self.synthesize(text)
             if mp3_bytes:
-                return mp3_bytes, ".mp3"
+                result = (mp3_bytes, ".mp3")
+
+        if result is not None and len(clean_key) <= 64 and len(self._tts_cache) < 32:
+            self._tts_cache[clean_key] = result
+        return result
         return None
 
     def synthesize(self, text: str) -> Optional[bytes]:

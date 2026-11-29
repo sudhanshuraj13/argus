@@ -453,6 +453,7 @@ class VisionModule:
                 ],
                 max_tokens=150,
                 temperature=0.35,
+                timeout=12.0,
             )
             t_api = time.time() - t0
             print(f"    [Vision] Vision API ({self.model_name}) took {t_api:.2f}s")

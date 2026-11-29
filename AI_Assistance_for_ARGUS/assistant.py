@@ -86,6 +86,7 @@ class AssistantEngine:
                     base_url=base_url,
                     model=model,
                     temperature=0,
+                    request_timeout=10.0,
                 )
                 print(f"[AssistantEngine] LLM client initialized: {model} on {base_url}")
             except Exception as e:
@@ -137,6 +138,7 @@ class AssistantEngine:
                     model=GROQ_FALLBACK_TEXT_MODEL,
                     temperature=0.3,
                     reasoning_effort="low",
+                    request_timeout=10.0,
                 )
             except Exception:
                 self.fallback_client = None

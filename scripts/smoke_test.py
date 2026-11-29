@@ -145,6 +145,10 @@ def check_wake_word_and_vision_config() -> None:
 
     matched9, _ = extract_wake_command("in august the weather is warm")
     assert not matched9
+    matched10, cmd10 = extract_wake_command("hey you are gust can you describe the speed")
+    assert matched10 and cmd10 == "can you describe the speed", (matched10, cmd10)
+    matched11, cmd11 = extract_wake_command("you are gust")
+    assert matched11 and cmd11 == "", (matched11, cmd11)
     assert callable(ai_speech.listen_for_wake_command)
 
     # Verify zero Groq Whisper API calls happen when local Vosk rejects background speech
@@ -210,6 +214,13 @@ def check_wake_word_and_vision_config() -> None:
         ve.speak("Hello friend")
         mock_play.assert_called_once()
         assert mock_play.call_args.kwargs["suffix"] == ".wav"
+
+    # Verify short-phrase TTS cache avoids repeated synthesis overhead
+    sm = ai_speech.SpeechManager()
+    with patch.object(sm, "synthesize_piper", return_value=padded) as mock_piper:
+        r1 = sm.synthesize_best("Yes, I'm listening.")
+        r2 = sm.synthesize_best("Yes, I'm listening.")
+        assert r1 == r2 and mock_piper.call_count == 1
 
     print("[PASS] Zero-token Vosk wake-word, Piper neural TTS, fast-path router, and model config verified")
 
