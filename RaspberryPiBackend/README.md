@@ -11,7 +11,7 @@ Lightweight FastAPI server for the ARGUS smart glasses project.
 - Accepts obstacle distance updates on `POST /distance`
 - Exposes LangGraph AI assistant & notes endpoints on `/ai/query`, `/ai/scene`, `/ai/notes`
 - Bridges speech-to-text (`/voice/transcribe`) and browser commands (`/voice/pending`, `/voice/result`)
-- Speaks responses using `espeak-ng`/`espeak` on Linux/Pi or `pyttsx3` on desktop
+- Speaks responses using Piper neural TTS -> `espeak-ng`/`espeak` fallback on Linux/Pi
 
 ## Environment Variables
 
@@ -40,5 +40,3 @@ Or manually from `RaspberryPiBackend/`:
 pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
-
-> **Note:** `voice_bridge.py` (optional PC microphone test client) requires `sounddevice` (`pip install sounddevice`) on the PC running the mic.
