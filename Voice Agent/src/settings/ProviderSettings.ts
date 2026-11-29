@@ -11,12 +11,14 @@ export interface ArgusProviderSettings {
   groqApiKey?: string | undefined
   agentqlApiKey?: string | undefined
   tinyfishApiKey?: string | undefined
+  backendUrl?: string | undefined
   executionMode: "local" | "remote"
 }
 
 export const DEFAULT_PROVIDER_SETTINGS: ArgusProviderSettings = {
   primaryProvider: "mock",
   selectedModel: "offline-rule-based",
+  backendUrl: "http://127.0.0.1:8000",
   executionMode: "local"
 }
 

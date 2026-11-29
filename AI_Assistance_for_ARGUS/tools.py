@@ -226,6 +226,51 @@ def build_argus_tools(
         spoken = now.strftime("It is %I:%M %p on %A, %B %d, %Y.")
         await params.result_callback({"result": spoken})
 
+    async def respond_to_browser_confirmation(params: FunctionCallParams) -> None:
+        approved = bool(params.arguments.get("approved", False))
+        task_id = str(params.arguments.get("task_id", "")).strip()
+
+        def _run() -> str:
+            from app.routers.voice import tasks
+
+            target = tasks.get(task_id) if task_id else None
+            if target is None:
+                for t in reversed(list(tasks.values())):
+                    if t.get("status") == "awaiting_confirmation":
+                        target = t
+                        break
+            if target is None:
+                return "There is no pending browser confirmation right now."
+            target["confirmation_approved"] = approved
+            target["status"] = "in_progress" if approved else "cancelled"
+            return (
+                f"Confirmed. Continuing browser task: {target.get('command', '')}."
+                if approved
+                else f"Cancelled browser task: {target.get('command', '')}."
+            )
+
+        await params.result_callback({"result": await asyncio.to_thread(_run)})
+
+    async def get_browser_task_status(params: FunctionCallParams) -> None:
+        task_id = str(params.arguments.get("task_id", "")).strip()
+
+        def _run() -> str:
+            from app.routers.voice import tasks
+
+            target = tasks.get(task_id) if task_id else (list(tasks.values())[-1] if tasks else None)
+            if target is None:
+                return "No browser task has been run yet."
+            status = target.get("status", "unknown")
+            if status == "completed":
+                return str(target.get("result") or "The browser task is finished.")
+            if status == "failed":
+                return f"The browser task failed: {target.get('error', 'unknown error')}."
+            if status == "awaiting_confirmation":
+                return str(target.get("confirmation_prompt") or "Waiting for your yes or no confirmation.")
+            return f"Browser task status is {status}: {target.get('latest_step') or target.get('command', '')}"
+
+        await params.result_callback({"result": await asyncio.to_thread(_run)})
+
     schemas = [
         FunctionSchema(
             name="describe_surroundings",
@@ -290,6 +335,32 @@ def build_argus_tools(
             properties={},
             required=[],
         ),
+        FunctionSchema(
+            name="respond_to_browser_confirmation",
+            description="Approve or cancel a sensitive browser action (such as checkout, purchase, or sending an email) after the user says yes or no.",
+            properties={
+                "approved": {
+                    "type": "boolean",
+                    "description": "True if the user confirmed/approved, False to cancel.",
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Optional browser task_id; omit to answer the most recent awaiting confirmation.",
+                },
+            },
+            required=["approved"],
+        ),
+        FunctionSchema(
+            name="get_browser_task_status",
+            description="Check the current status or result of the latest Chrome Voice Agent browser task.",
+            properties={
+                "task_id": {
+                    "type": "string",
+                    "description": "Optional browser task_id; omit for latest task.",
+                }
+            },
+            required=[],
+        ),
     ]
 
     handlers = {
@@ -301,5 +372,7 @@ def build_argus_tools(
         "manage_notes": manage_notes,
         "run_browser_command": run_browser_command,
         "get_current_time_and_date": get_current_time_and_date,
+        "respond_to_browser_confirmation": respond_to_browser_confirmation,
+        "get_browser_task_status": get_browser_task_status,
     }
     return schemas, handlers

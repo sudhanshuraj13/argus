@@ -86,6 +86,19 @@ export function SettingsPanel() {
         <details className="rounded-md border border-argus-line px-3 py-2">
           <summary className="cursor-pointer text-sm font-medium">Automation API keys</summary>
           <div className="mt-3 space-y-3">
+            <div>
+              <label className="block text-xs font-medium text-gray-600" htmlFor="argus-backend-url">
+                ARGUS Pi Backend URL
+              </label>
+              <input
+                id="argus-backend-url"
+                type="url"
+                className="mt-1 w-full rounded-md border border-argus-line bg-white px-3 py-2 text-sm text-black"
+                placeholder="http://10.136.50.146:8000"
+                value={settings.backendUrl ?? "http://127.0.0.1:8000"}
+                onChange={(event) => update({ backendUrl: event.target.value })}
+              />
+            </div>
             <SecretInput label="AgentQL API key" value={settings.agentqlApiKey} onChange={(agentqlApiKey) => update({ agentqlApiKey })} />
             <SecretInput label="TinyFish API key" value={settings.tinyfishApiKey} onChange={(tinyfishApiKey) => update({ tinyfishApiKey })} />
           </div>

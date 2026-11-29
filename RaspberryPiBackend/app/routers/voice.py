@@ -4,7 +4,14 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from app.core.models import VoiceCommandPayload, VoiceResultPayload, VoiceTaskResponse
+from app.core.models import (
+    VoiceCommandPayload,
+    VoiceConfirmDecisionPayload,
+    VoiceConfirmRequestPayload,
+    VoiceProgressPayload,
+    VoiceResultPayload,
+    VoiceTaskResponse,
+)
 from app.services.stt import stt_service
 from app.services.voice import voice_engine
 
@@ -129,6 +136,72 @@ async def get_pending_command():
     return {"ok": True, "task": None}
 
 
+@router.post("/voice/progress")
+async def post_voice_progress(payload: VoiceProgressPayload):
+    task = tasks.get(payload.task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task ID not found")
+
+    task.setdefault("steps", []).append(payload.step)
+    task["latest_step"] = payload.step
+    if payload.speak:
+        voice_engine.speak(payload.step)
+    return {"ok": True, "task_id": payload.task_id, "step": payload.step}
+
+
+@router.post("/voice/confirm/request")
+async def request_voice_confirmation(payload: VoiceConfirmRequestPayload):
+    task = tasks.get(payload.task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task ID not found")
+
+    task["status"] = "awaiting_confirmation"
+    task["confirmation_prompt"] = payload.prompt
+    task["confirmation_approved"] = None
+    if payload.action_summary:
+        task["action_summary"] = payload.action_summary
+
+    voice_engine.speak(payload.prompt)
+    return {
+        "ok": True,
+        "task_id": payload.task_id,
+        "status": task["status"],
+        "prompt": payload.prompt,
+    }
+
+
+@router.post("/voice/confirm/respond")
+async def respond_voice_confirmation(payload: VoiceConfirmDecisionPayload):
+    task = tasks.get(payload.task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task ID not found")
+
+    task["confirmation_approved"] = payload.approved
+    task["confirmation_reason"] = payload.reason
+    task["status"] = "in_progress" if payload.approved else "cancelled"
+    return {
+        "ok": True,
+        "task_id": payload.task_id,
+        "status": task["status"],
+        "confirmation_approved": task["confirmation_approved"],
+    }
+
+
+@router.get("/voice/confirm/status/{task_id}")
+async def get_confirmation_status(task_id: str):
+    task = tasks.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task ID not found")
+
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "status": task["status"],
+        "confirmation_prompt": task.get("confirmation_prompt"),
+        "confirmation_approved": task.get("confirmation_approved"),
+    }
+
+
 @router.post("/voice/result")
 async def submit_voice_result(payload: VoiceResultPayload):
     task = tasks.get(payload.task_id)
@@ -137,15 +210,14 @@ async def submit_voice_result(payload: VoiceResultPayload):
 
     if payload.ok:
         task["status"] = "completed"
-        task["result"] = payload.result or "Task executed successfully"
+        task["result"] = payload.result or "Done."
         task["error"] = None
-        spoken_text = f"Voice command completed: {task['result']}"
+        spoken_text = task["result"]
     else:
         task["status"] = "failed"
         task["error"] = payload.error or "Unknown error during execution"
-        spoken_text = f"Voice command failed: {task['error']}"
+        spoken_text = f"Sorry, I couldn't finish that: {task['error']}"
 
-    # Speak result via pyttsx3
     voice_engine.speak(spoken_text)
 
     print(f"[VOICE ROUTER] Task [{payload.task_id}] finished: {task['status']}")

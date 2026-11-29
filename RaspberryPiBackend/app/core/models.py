@@ -37,6 +37,24 @@ class VoiceResultPayload(BaseModel):
     error: str | None = None
 
 
+class VoiceProgressPayload(BaseModel):
+    task_id: str
+    step: str = Field(..., min_length=1)
+    speak: bool = False
+
+
+class VoiceConfirmRequestPayload(BaseModel):
+    task_id: str
+    prompt: str = Field(..., min_length=1)
+    action_summary: str | None = None
+
+
+class VoiceConfirmDecisionPayload(BaseModel):
+    task_id: str
+    approved: bool
+    reason: str | None = None
+
+
 class VoiceTaskResponse(BaseModel):
     ok: bool
     task_id: str
@@ -45,6 +63,8 @@ class VoiceTaskResponse(BaseModel):
     result: str | None = None
     error: str | None = None
     message: str | None = None
+    confirmation_prompt: str | None = None
+    confirmation_approved: bool | None = None
 
 
 @dataclass

@@ -62,8 +62,26 @@ chrome.runtime.onMessage.addListener(
 
 // ─── Hardware / RaspberryPiBackend Polling Bridge ────────────────────────────
 import { BackendBridge } from "~/services/BackendBridge"
+import { ProviderSettingsStore } from "~/settings/ProviderSettings"
 
-const bridge = new BackendBridge("http://127.0.0.1:8000", 3000)
+const settingsStore = new ProviderSettingsStore()
+const bridge = new BackendBridge("http://127.0.0.1:8000", 1000)
+
+void settingsStore.load().then((loaded) => {
+  if (loaded.backendUrl) {
+    bridge.setBackendUrl(loaded.backendUrl)
+  }
+})
+
+if (chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local") return
+    const updated = changes["argus.providerSettings"]?.newValue as { backendUrl?: string } | undefined
+    if (updated?.backendUrl) {
+      bridge.setBackendUrl(updated.backendUrl)
+    }
+  })
+}
 
 bridge.startPolling(async (task) => {
   console.log(`[ARGUS Background] Received command from voice bridge: "${task.command}"`)
