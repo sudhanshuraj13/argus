@@ -31,8 +31,12 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3-turbo")
 
-# Zero-token local offline wake-word / STT fallback (Vosk)
-WAKE_WORD_ENGINE = os.getenv("WAKE_WORD_ENGINE", "vosk")
+# Zero-token local offline wake-word / VAD / STT configuration
+WAKE_WORD_ENGINE = os.getenv("WAKE_WORD_ENGINE", "sherpa_kws")
+SHERPA_KWS_MODEL_NAME = os.getenv("SHERPA_KWS_MODEL_NAME", "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01")
+SHERPA_KWS_MODEL_DIR = _resolve_local_path(os.getenv("SHERPA_KWS_MODEL_DIR", f"models/{SHERPA_KWS_MODEL_NAME}"))
+SILERO_VAD_MODEL_PATH = _resolve_local_path(os.getenv("SILERO_VAD_MODEL_PATH", "models/silero_vad.onnx"))
+WAKE_WORD_CHIME = os.getenv("WAKE_WORD_CHIME", "1").strip().lower() not in ("0", "false", "no", "off")
 VOSK_MODEL_NAME = os.getenv("VOSK_MODEL_NAME", "vosk-model-small-en-in-0.4")
 VOSK_MODEL_DIR = _resolve_local_path(os.getenv("VOSK_MODEL_DIR", f"models/{VOSK_MODEL_NAME}"))
 
