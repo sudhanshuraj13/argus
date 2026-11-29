@@ -1,0 +1,237 @@
+"""Unit and pipeline tests for Phase 2 Pipecat core, WakeGateProcessor, and echo suppression."""
+
+from __future__ import annotations
+
+import asyncio
+import pathlib
+import sys
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
+BACKEND_DIR = ROOT_DIR / "RaspberryPiBackend"
+AI_DIR = ROOT_DIR / "AI_Assistance_for_ARGUS"
+for p in (ROOT_DIR, BACKEND_DIR, AI_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    CancelFrame,
+    EndFrame,
+    Frame,
+    InputAudioRawFrame,
+    OutputAudioRawFrame,
+    StartFrame,
+    TTSSpeakFrame,
+)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.runner import WorkerRunner
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+
+
+class _FrameCollector(FrameProcessor):
+    """Test helper capturing downstream and upstream frames."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.downstream: list[Frame] = []
+        self.upstream: list[Frame] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM:
+            self.downstream.append(frame)
+        else:
+            self.upstream.append(frame)
+        await self.push_frame(frame, direction)
+
+
+def test_wake_gate_drops_idle_audio_and_wakes_with_chime() -> None:
+    from app.services.pipecat_agent import WakeGateProcessor
+
+    fake_detector = MagicMock()
+    # First chunk: no wake word; second chunk: wake hit!
+    fake_detector.process_pcm16.side_effect = [None, "@HEY_ARGUS", None]
+
+    gate = WakeGateProcessor(
+        detector=fake_detector,
+        wake_window_secs=5.0,
+        follow_up_secs=5.0,
+        echo_cooldown_secs=0.25,
+        play_chime=True,
+    )
+    collector = _FrameCollector()
+
+    async def scenario() -> None:
+        worker = PipelineWorker(
+            Pipeline([gate, collector]),
+            params=PipelineParams(enable_metrics=False, enable_usage_metrics=False),
+            idle_timeout_secs=None,
+            cancel_on_idle_timeout=False,
+        )
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        run_task = asyncio.create_task(runner.run())
+        await asyncio.sleep(0.05)
+
+        pcm = b"\x01\x00" * 1600
+        # 1. Idle audio must be blocked downstream (0 API tokens)
+        await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await asyncio.sleep(0.03)
+        assert not any(isinstance(f, InputAudioRawFrame) for f in collector.downstream)
+        assert gate.is_awake is False
+
+        # 2. Wake keyword detected -> emits 55ms OutputAudioRawFrame chime + opens gate
+        await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await asyncio.sleep(0.03)
+        assert gate.is_awake is True
+        assert any(isinstance(f, OutputAudioRawFrame) for f in collector.downstream)
+
+        # 3. Post-wake audio flows downstream
+        collector.downstream.clear()
+        await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await asyncio.sleep(0.03)
+        assert any(isinstance(f, InputAudioRawFrame) for f in collector.downstream)
+
+        await worker.queue_frame(EndFrame())
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+    asyncio.run(scenario())
+
+
+def test_wake_gate_suppresses_mic_while_bot_speaks_and_keeps_followup() -> None:
+    from app.services.pipecat_agent import WakeGateProcessor
+
+    fake_detector = MagicMock()
+    fake_detector.process_pcm16.return_value = None
+    now = [100.0]
+
+    gate = WakeGateProcessor(
+        detector=fake_detector,
+        wake_window_secs=5.0,
+        follow_up_secs=6.0,
+        echo_cooldown_secs=0.3,
+        play_chime=False,
+        clock=lambda: now[0],
+    )
+    gate.open_wake_window(reason="test")
+    collector = _FrameCollector()
+
+    async def scenario() -> None:
+        worker = PipelineWorker(
+            Pipeline([gate, collector]),
+            params=PipelineParams(enable_metrics=False, enable_usage_metrics=False),
+            idle_timeout_secs=None,
+            cancel_on_idle_timeout=False,
+        )
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        run_task = asyncio.create_task(runner.run())
+        await asyncio.sleep(0.05)
+
+        pcm = b"\x02\x00" * 1600
+        # Bot starts speaking (upstream notification from output transport -> gate)
+        await collector.push_frame(BotStartedSpeakingFrame(), FrameDirection.UPSTREAM)
+        await asyncio.sleep(0.03)
+        assert gate.bot_speaking is True
+
+        # Mic audio during TTS playback MUST be suppressed (not pushed downstream, not fed to KWS)
+        collector.downstream.clear()
+        await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await asyncio.sleep(0.03)
+        assert not any(isinstance(f, InputAudioRawFrame) for f in collector.downstream)
+        fake_detector.process_pcm16.assert_not_called()
+
+        # Bot stops speaking -> echo cooldown 0.3s, still suppresses during cooldown
+        await collector.push_frame(BotStoppedSpeakingFrame(), FrameDirection.UPSTREAM)
+        await asyncio.sleep(0.03)
+        assert gate.bot_speaking is False
+        now[0] = 100.15
+        await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await asyncio.sleep(0.03)
+        assert not any(isinstance(f, InputAudioRawFrame) for f in collector.downstream)
+
+        # Past cooldown, follow-up window stays awake so blind user can reply naturally
+        now[0] = 100.50
+        await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await asyncio.sleep(0.03)
+        assert any(isinstance(f, InputAudioRawFrame) for f in collector.downstream)
+
+        # Past follow-up window -> returns to zero-token sleep
+        now[0] = 110.0
+        collector.downstream.clear()
+        await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
+        await asyncio.sleep(0.03)
+        assert not any(isinstance(f, InputAudioRawFrame) for f in collector.downstream)
+        assert gate.is_awake is False
+
+        await worker.queue_frame(EndFrame())
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+    asyncio.run(scenario())
+
+
+def test_pipecat_runtime_builds_and_stops_cleanly_with_injected_mocks() -> None:
+    from app.services.pipecat_agent import ARGUS_BLIND_SYSTEM_PROMPT, PipecatVoiceRuntime
+
+    assert "blind" in ARGUS_BLIND_SYSTEM_PROMPT.lower()
+    assert "left" in ARGUS_BLIND_SYSTEM_PROMPT.lower()
+
+    class _DummyPassThrough(FrameProcessor):
+        async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+            await super().process_frame(frame, direction)
+            await self.push_frame(frame, direction)
+
+    fake_detector = MagicMock()
+    fake_detector.process_pcm16.return_value = None
+    in_proc = _DummyPassThrough()
+    out_collector = _FrameCollector()
+
+    runtime = PipecatVoiceRuntime(
+        groq_api_key="test-key",
+        detector=fake_detector,
+        input_processor=in_proc,
+        output_processor=out_collector,
+        stt_processor=_DummyPassThrough(),
+        llm_processor=_DummyPassThrough(),
+        tts_processor=_DummyPassThrough(),
+        use_vad=False,
+    )
+
+    async def scenario() -> None:
+        task = runtime.build_task()
+        assert runtime.task is task
+        runner_task = asyncio.create_task(runtime.run())
+        await asyncio.sleep(0.05)
+        await runtime.speak_text("Path ahead looks clear.")
+        await asyncio.sleep(0.05)
+        await runtime.stop()
+        await asyncio.wait_for(runner_task, timeout=2.0)
+
+        assert any(
+            isinstance(f, TTSSpeakFrame) and f.text == "Path ahead looks clear."
+            for f in out_collector.downstream
+        )
+        assert any(isinstance(f, (EndFrame, CancelFrame)) for f in out_collector.downstream)
+
+    asyncio.run(scenario())
+
+
+def test_voice_engine_delegates_to_registered_pipeline_speaker() -> None:
+    from app.services.voice import VoiceEngine
+
+    spoken: list[str] = []
+    engine = VoiceEngine()
+    engine.enabled = True
+    engine.set_pipeline_speaker(spoken.append)
+    try:
+        engine.speak("Careful, step down ahead.")
+    finally:
+        engine.set_pipeline_speaker(None)
+
+    assert spoken == ["Careful, step down ahead."]

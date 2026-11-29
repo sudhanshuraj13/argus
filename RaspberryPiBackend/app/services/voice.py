@@ -4,7 +4,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.core.config import settings
 
@@ -16,9 +16,10 @@ if str(AI_ASSISTANCE_DIR) not in sys.path:
 class VoiceEngine:
     """
     Thread-safe TTS engine prioritizing natural open-source neural speech:
-      1. Offline open-source Piper neural voice (en_US-lessac-medium via PipeWire/ALSA)
-      2. Free Edge-TTS neural fallback (en-US-AriaNeural / hi-IN-SwaraNeural)
-      3. Last-resort offline eSpeak-NG / pyttsx3
+      1. Active Pipecat streaming output pipeline (shared audio queue + echo guard)
+      2. Offline open-source Piper neural voice (en_US-lessac-medium via PipeWire/ALSA)
+      3. Free Edge-TTS neural fallback (en-US-AriaNeural / hi-IN-SwaraNeural)
+      4. Last-resort offline eSpeak-NG / pyttsx3
     """
 
     def __init__(self) -> None:
@@ -26,6 +27,12 @@ class VoiceEngine:
         self._lock = threading.Lock()
         self._engine = None
         self._speech_mgr: Any | None = None
+        self._pipeline_speaker: Callable[[str], None] | None = None
+
+    def set_pipeline_speaker(self, callback: Callable[[str], None] | None) -> None:
+        """Route VoiceEngine.speak() through an active Pipecat output queue when running."""
+        with self._lock:
+            self._pipeline_speaker = callback
 
     def _get_speech_manager(self):
         """Reuse ai_assistant.speech_manager when available to avoid duplicate models."""
@@ -52,6 +59,15 @@ class VoiceEngine:
             if text:
                 print(f"[VOICE] {text}")
             return
+
+        with self._lock:
+            pipeline_cb = self._pipeline_speaker
+        if pipeline_cb is not None:
+            try:
+                pipeline_cb(text)
+                return
+            except Exception as exc:
+                print(f"[VOICE] Pipecat speaker fallback notice: {exc}")
 
         with self._lock:
             mgr = self._get_speech_manager()
