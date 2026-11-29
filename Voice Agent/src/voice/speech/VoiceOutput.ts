@@ -28,7 +28,7 @@ export class VoiceOutput {
     if (premiumVoice) return premiumVoice
 
     // 3. Fallback to any English voice, or just the first available
-    return voices.find((v) => v.lang.startsWith("en")) ?? voices[0]
+    return voices.find((v) => v.lang.startsWith("en")) ?? voices[0] ?? null
   }
 
   speak(message: string): void {

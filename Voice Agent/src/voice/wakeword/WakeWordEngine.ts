@@ -1,7 +1,7 @@
 import { WakeWordListener } from "./WakeWordListener"
 
 export class WakeWordEngine {
-  private recognition: SpeechRecognition | undefined
+  private recognition: any
   private isRunning = false
   private readonly listener = new WakeWordListener()
 
@@ -21,7 +21,7 @@ export class WakeWordEngine {
     this.recognition.interimResults = true // We want to catch the wake word ASAP
     this.recognition.lang = "en-US"
 
-    this.recognition.onresult = (event) => {
+    this.recognition.onresult = (event: any) => {
       // Get the latest interim or final result
       const latest = event.results.item(event.results.length - 1)
       const transcript = latest[0].transcript.toLowerCase()
@@ -42,7 +42,7 @@ export class WakeWordEngine {
       }
     }
 
-    this.recognition.onerror = (event) => {
+    this.recognition.onerror = (event: any) => {
       if (event.error === "no-speech") return // Ignore silence errors
       if (event.error === "not-allowed") {
         this.stop()

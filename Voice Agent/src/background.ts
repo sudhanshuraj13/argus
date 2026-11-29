@@ -62,10 +62,12 @@ chrome.runtime.onMessage.addListener(
 
 // ─── Hardware / RaspberryPiBackend Polling Bridge ────────────────────────────
 import { BackendBridge } from "~/services/BackendBridge"
+import { BackgroundAgentLoop } from "~/orchestration/BackgroundAgentLoop"
 import { ProviderSettingsStore } from "~/settings/ProviderSettings"
 
 const settingsStore = new ProviderSettingsStore()
 const bridge = new BackendBridge("http://127.0.0.1:8000", 1000)
+const agentLoop = new BackgroundAgentLoop(bridge)
 
 void settingsStore.load().then((loaded) => {
   if (loaded.backendUrl) {
@@ -94,8 +96,12 @@ bridge.startPolling(async (task) => {
     "go to youtube": "https://www.youtube.com",
     "open google": "https://www.google.com",
     "go to google": "https://www.google.com",
-    "open amazon": "https://www.amazon.com",
-    "go to amazon": "https://www.amazon.com",
+    "open amazon": "https://www.amazon.in",
+    "go to amazon": "https://www.amazon.in",
+    "open flipkart": "https://www.flipkart.com",
+    "go to flipkart": "https://www.flipkart.com",
+    "open gmail": "https://mail.google.com",
+    "go to gmail": "https://mail.google.com",
     "open wikipedia": "https://www.wikipedia.org",
     "go to wikipedia": "https://www.wikipedia.org",
     "open reddit": "https://www.reddit.com",
@@ -118,31 +124,29 @@ bridge.startPolling(async (task) => {
     return `Opened ${url} in a new tab.`
   }
 
-  // 3. Forward in-page automation commands to the active tab's content script
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
-  if (!tab?.id) {
-    throw new Error("No active browser tab found to run voice automation command.")
-  }
-
+  // 3. Multi-step Playbook + Indexed DOM Background Agent Loop (YouTube, Amazon, Flipkart, Gmail, general)
   try {
-    const response = await chrome.tabs.sendMessage(tab.id, {
-      type: "ARGUS_RUN_COMMAND",
-      command: task.command,
-    })
-
-    if (!response || !response.ok) {
-      throw new Error(response?.error || "Failed to execute command in active browser tab.")
-    }
-
-    return response.result || `Command "${task.command}" dispatched to browser tab.`
-  } catch (err: any) {
-    // If content script was unreachable (e.g. on chrome://newtab), handle search as fallback
+    const currentSettings = await settingsStore.load()
+    return await agentLoop.executeTask(task, currentSettings)
+  } catch (agentErr: any) {
+    // 4. Fallback to Google Search or active content script if needed
     if (rawCmd.startsWith("search ") || rawCmd.startsWith("search for ")) {
       const query = rawCmd.replace(/^search\s+(for\s+)?/, "")
       await chrome.tabs.create({ url: `https://www.google.com/search?q=${encodeURIComponent(query)}`, active: true })
       return `Searched Google for "${query}".`
     }
-    throw err
+
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+    if (tab?.id) {
+      const response = await chrome.tabs.sendMessage(tab.id, {
+        type: "ARGUS_RUN_COMMAND",
+        command: task.command,
+      })
+      if (response?.ok) {
+        return response.result || `Command "${task.command}" executed.`
+      }
+    }
+    throw agentErr
   }
 })
 
