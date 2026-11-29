@@ -154,17 +154,27 @@ def build_argus_keywords_file(
 
 
 def _download_file(url: str, destination: pathlib.Path) -> None:
-    """Download a binary file atomically over HTTPS."""
+    """Download a binary file atomically over HTTPS with periodic progress output."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".argus_dl_", dir=str(destination.parent))
     os.close(fd)
     tmp_path = pathlib.Path(tmp_name)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "ARGUS/1.0"})
-        with urllib.request.urlopen(req, timeout=120) as resp, tmp_path.open("wb") as out:
+        with urllib.request.urlopen(req, timeout=180) as resp, tmp_path.open("wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            next_report = 0.1
+            print(f"[ARGUS] Downloading {destination.name} ({total / (1024 * 1024):.1f} MB)..." if total else f"[ARGUS] Downloading {destination.name}...")
             while chunk := resp.read(65536):
                 out.write(chunk)
+                downloaded += len(chunk)
+                if total > 0 and (downloaded / total) >= next_report:
+                    pct = min(100, int((downloaded * 100) / total))
+                    print(f"[ARGUS]   {destination.name}: {pct}% ({downloaded / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MB)")
+                    next_report += 0.2
         os.replace(tmp_path, destination)
+        print(f"[ARGUS] Downloaded {destination.name}")
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise

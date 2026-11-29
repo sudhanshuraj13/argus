@@ -57,7 +57,8 @@ if str(AI_ASSISTANCE_DIR) not in sys.path:
     sys.path.insert(0, str(AI_ASSISTANCE_DIR))
 
 import config as ai_config  # noqa: E402
-from wake_kws import SherpaWakeDetector, generate_chime_wav  # noqa: E402
+from speech import _piper_voice_urls  # noqa: E402
+from wake_kws import SherpaWakeDetector, _download_file, generate_chime_wav  # noqa: E402
 
 
 ARGUS_BLIND_SYSTEM_PROMPT = (
@@ -186,10 +187,28 @@ class WakeGateProcessor(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
+def _ensure_piper_voice_atomic(voice_name: str, piper_dir: pathlib.Path) -> None:
+    """Ensure Piper ONNX and JSON config exist completely before PiperTTSService loads them."""
+    piper_dir.mkdir(parents=True, exist_ok=True)
+    onnx_path = piper_dir / f"{voice_name}.onnx"
+    json_path = piper_dir / f"{voice_name}.onnx.json"
+    onnx_url, json_url = _piper_voice_urls(voice_name)
+
+    if onnx_path.exists() and onnx_path.stat().st_size < 1_000_000:
+        onnx_path.unlink(missing_ok=True)
+    if json_path.exists() and json_path.stat().st_size < 100:
+        json_path.unlink(missing_ok=True)
+
+    if not onnx_path.exists():
+        _download_file(onnx_url, onnx_path)
+    if not json_path.exists():
+        _download_file(json_url, json_path)
+
+
 def _create_default_tts() -> FrameProcessor:
     """Create PiperTTSService for local offline sentence-streaming TTS."""
     piper_dir = pathlib.Path(ai_config.PIPER_MODEL_DIR)
-    piper_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_piper_voice_atomic(ai_config.PIPER_VOICE_MODEL, piper_dir)
     return PiperTTSService(
         download_dir=piper_dir,
         settings=PiperTTSService.Settings(voice=ai_config.PIPER_VOICE_MODEL),
@@ -270,6 +289,10 @@ class PipecatVoiceRuntime:
             detector=self._detector,
             play_chime=bool(ai_config.WAKE_WORD_CHIME),
         )
+        if self._detector is None and self._stt_processor is None:
+            print("[PIPECAT] Loading sherpa-onnx KWS + Silero VAD...")
+            self.wake_gate._get_detector()
+            print("[PIPECAT] sherpa-onnx KWS + Silero VAD ready.")
 
         stt = self._stt_processor or GroqSTTService(
             api_key=self._groq_api_key,
@@ -342,6 +365,7 @@ class PipecatVoiceRuntime:
         assert self.task is not None
         self._runner = WorkerRunner(handle_sigint=False)
         await self._runner.add_workers(self.task)
+        print("[PIPECAT] Voice pipeline live — listening for 'Hey ARGUS' (0 API tokens while idle)")
         await self._runner.run()
 
     def start_background(self) -> None:
