@@ -87,6 +87,7 @@ class WakeGateProcessor(FrameProcessor):
         follow_up_secs: float = 6.0,
         echo_cooldown_secs: float = 0.30,
         play_chime: bool = True,
+        out_sample_rate: int = 24000,
         clock: Callable[[], float] | None = None,
         on_wake: Callable[[str], None] | None = None,
     ) -> None:
@@ -96,6 +97,7 @@ class WakeGateProcessor(FrameProcessor):
         self._follow_up_secs = follow_up_secs
         self._echo_cooldown_secs = echo_cooldown_secs
         self._play_chime = play_chime
+        self._out_sample_rate = out_sample_rate
         self._clock = clock or time.monotonic
         self._on_wake = on_wake
 
@@ -173,8 +175,9 @@ class WakeGateProcessor(FrameProcessor):
                 self.open_wake_window(duration_secs=self._wake_window_secs, reason=f"kws:{keyword}")
                 print(f"[WAKE WORD] sherpa-onnx heard: '{keyword}'")
                 if self._play_chime:
-                    sr = frame.sample_rate or 16000
-                    pcm, chime_sr, channels = _wav_to_pcm16(generate_chime_wav(sample_rate=sr, duration_ms=55))
+                    pcm, chime_sr, channels = _wav_to_pcm16(
+                        generate_chime_wav(sample_rate=self._out_sample_rate, duration_ms=55)
+                    )
                     await self.push_frame(
                         OutputAudioRawFrame(audio=pcm, sample_rate=chime_sr, num_channels=channels),
                         FrameDirection.DOWNSTREAM,
@@ -275,7 +278,7 @@ class PipecatVoiceRuntime:
                     audio_in_sample_rate=16000,
                     audio_in_channels=1,
                     audio_out_enabled=(self._output_processor is None),
-                    audio_out_sample_rate=22050,
+                    audio_out_sample_rate=24000,
                     audio_out_channels=1,
                     input_device_index=self._input_device_index,
                     output_device_index=self._output_device_index,
@@ -288,6 +291,7 @@ class PipecatVoiceRuntime:
         self.wake_gate = WakeGateProcessor(
             detector=self._detector,
             play_chime=bool(ai_config.WAKE_WORD_CHIME),
+            out_sample_rate=24000,
         )
         if self._detector is None and self._stt_processor is None:
             print("[PIPECAT] Loading sherpa-onnx KWS + Silero VAD...")

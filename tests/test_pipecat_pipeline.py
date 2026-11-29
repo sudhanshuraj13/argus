@@ -86,11 +86,12 @@ def test_wake_gate_drops_idle_audio_and_wakes_with_chime() -> None:
         assert not any(isinstance(f, InputAudioRawFrame) for f in collector.downstream)
         assert gate.is_awake is False
 
-        # 2. Wake keyword detected -> emits 55ms OutputAudioRawFrame chime + opens gate
+        # 2. Wake keyword detected -> emits 55ms OutputAudioRawFrame chime at 24kHz + opens gate
         await worker.queue_frame(InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1))
         await asyncio.sleep(0.03)
         assert gate.is_awake is True
-        assert any(isinstance(f, OutputAudioRawFrame) for f in collector.downstream)
+        chime_frames = [f for f in collector.downstream if isinstance(f, OutputAudioRawFrame)]
+        assert chime_frames and chime_frames[0].sample_rate == 24000
 
         # 3. Post-wake audio flows downstream
         collector.downstream.clear()
