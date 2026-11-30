@@ -294,12 +294,34 @@ bool initCamera() {
     config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
   }
 
-  esp_err_t err = esp_camera_init(&config);
-  if (err != ESP_OK) {
-    Serial.printf("[camera] init failed with error 0x%x\n", err);
-    return false;
+  // Power-cycle OV2640 sensor cleanly via PWDN before I2C/SCCB probe (fixes ESP32 Core 3.x i2c.master timeout)
+  if (PWDN_GPIO_NUM >= 0) {
+    pinMode(PWDN_GPIO_NUM, OUTPUT);
+    digitalWrite(PWDN_GPIO_NUM, HIGH);
+    delay(50);
+    digitalWrite(PWDN_GPIO_NUM, LOW);
+    delay(100);
   }
-  return true;
+
+  const int xclkOptions[3] = {20000000, 10000000, 10000000};
+  for (int attempt = 0; attempt < 3; attempt++) {
+    config.xclk_freq_hz = xclkOptions[attempt];
+    esp_err_t err = esp_camera_init(&config);
+    if (err == ESP_OK) {
+      return true;
+    }
+    Serial.printf("[camera] init attempt %d failed with error 0x%x\n", attempt + 1, err);
+    esp_camera_deinit();
+    if (PWDN_GPIO_NUM >= 0) {
+      digitalWrite(PWDN_GPIO_NUM, HIGH);
+      delay(60);
+      digitalWrite(PWDN_GPIO_NUM, LOW);
+      delay(120);
+    } else {
+      delay(150);
+    }
+  }
+  return false;
 }
 
 // =====================================================================
