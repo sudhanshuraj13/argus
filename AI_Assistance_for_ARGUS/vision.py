@@ -15,6 +15,7 @@ import io
 import ipaddress
 import re
 import socket
+import struct
 import sys
 import threading
 import time
@@ -36,6 +37,62 @@ try:
     REQUESTS_AVAILABLE = True
 except ImportError:
     REQUESTS_AVAILABLE = False
+
+try:
+    import serial as _serial
+    import serial.tools.list_ports as _serial_list_ports
+    SERIAL_AVAILABLE = True
+except ImportError:
+    _serial = None
+    _serial_list_ports = None
+    SERIAL_AVAILABLE = False
+
+SERIAL_CAM_MAGIC = b"AGJP"
+SERIAL_CAM_BAUD = 921600
+
+
+def _read_exact(ser, size: int, deadline: float) -> bytes:
+    """Read exact `size` bytes from a pyserial-like stream before `deadline`."""
+    buf = bytearray()
+    while len(buf) < size:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"Timed out reading {size} bytes from USB serial camera")
+        chunk = ser.read(size - len(buf))
+        if chunk:
+            buf.extend(chunk)
+        else:
+            time.sleep(0.005)
+    return bytes(buf)
+
+
+def _read_serial_jpeg_frame(ser, timeout_s: float = 3.0) -> bytes:
+    """Request one JPEG frame over USB Serial (`CAPTURE\\n` -> `AGJP` + uint32 len + JPEG)."""
+    if hasattr(ser, "reset_input_buffer"):
+        ser.reset_input_buffer()
+    ser.write(b"CAPTURE\n")
+    if hasattr(ser, "flush"):
+        ser.flush()
+
+    deadline = time.monotonic() + timeout_s
+    window = bytearray()
+    while True:
+        if time.monotonic() > deadline:
+            raise TimeoutError("Timed out waiting for AGJP frame header from ESP32-CAM")
+        byte = ser.read(1)
+        if not byte:
+            time.sleep(0.005)
+            continue
+        window.extend(byte)
+        if len(window) > 4:
+            del window[:-4]
+        if bytes(window) == SERIAL_CAM_MAGIC:
+            break
+
+    len_bytes = _read_exact(ser, 4, deadline)
+    (jpeg_len,) = struct.unpack("<I", len_bytes)
+    if jpeg_len < 100 or jpeg_len > 2_000_000:
+        raise ValueError(f"Invalid JPEG length from ESP32-CAM serial: {jpeg_len}")
+    return _read_exact(ser, jpeg_len, deadline)
 
 # Import config
 from config import (
@@ -96,11 +153,21 @@ class VisionModule:
         self.scene_prompt = SCENE_PROMPT
         raw_url = esp32_url.strip().rstrip("/") if esp32_url else ""
         self._configured_esp32_url = raw_url
-        self._use_esp32 = bool(raw_url)
+        self._use_serial = raw_url.lower().startswith("serial")
+        self._serial_port_hint = ""
+        if self._use_serial and "://" in raw_url:
+            self._serial_port_hint = raw_url.split("://", 1)[1].strip()
+        self._serial_conn = None
+        self._use_esp32 = bool(raw_url) and not self._use_serial
         self.esp32_url = "" if raw_url.lower() == "auto" else raw_url
         self._last_discovery_time = 0.0
         self._discovery_lock = threading.Lock()
 
+        if self._use_serial and not SERIAL_AVAILABLE:
+            raise ImportError(
+                "The 'pyserial' library is required for USB serial ESP32-CAM mode. "
+                "Install it with: pip install pyserial"
+            )
         if self._use_esp32 and not REQUESTS_AVAILABLE:
             raise ImportError(
                 "The 'requests' library is required for ESP32-CAM. "
@@ -127,7 +194,7 @@ class VisionModule:
         self._bg_running = True
         self._bg_thread = None
 
-        if self._use_esp32:
+        if self._use_esp32 or self._use_serial:
             self._bg_thread = threading.Thread(
                 target=self._background_frame_fetcher,
                 name="ESP32-FrameBuffer",
@@ -135,12 +202,87 @@ class VisionModule:
             )
             self._bg_thread.start()
 
+    def _open_serial_port(self):
+        """Open (or reuse) the USB Serial connection to ESP32-CAM."""
+        if self._serial_conn is not None and getattr(self._serial_conn, "is_open", False):
+            return self._serial_conn
+        if not SERIAL_AVAILABLE or _serial is None:
+            raise RuntimeError("pyserial is not installed.")
+
+        candidates: list[str] = []
+        if self._serial_port_hint:
+            candidates.append(self._serial_port_hint)
+        elif _serial_list_ports is not None:
+            ports = list(_serial_list_ports.comports())
+            ports.sort(
+                key=lambda p: (
+                    0 if any(k in (p.device + " " + (p.description or "")).lower() for k in ("ttyusb", "ttyacm", "ch340", "cp210", "usb")) else 1,
+                    p.device,
+                )
+            )
+            candidates.extend(p.device for p in ports)
+
+        for port in candidates:
+            try:
+                conn = _serial.Serial(port, baudrate=SERIAL_CAM_BAUD, timeout=0.2)
+                conn.reset_input_buffer()
+                conn.write(b"PING\n")
+                conn.flush()
+                deadline = time.monotonic() + 1.0
+                reply = b""
+                while time.monotonic() < deadline:
+                    line = conn.readline()
+                    if line:
+                        reply += line
+                        if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply:
+                            break
+                if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply or self._serial_port_hint:
+                    self._serial_conn = conn
+                    print(f"    [Vision] Connected to ESP32-CAM over USB Serial at {port} ({SERIAL_CAM_BAUD} baud)")
+                    return conn
+                conn.close()
+            except Exception:
+                continue
+
+        raise RuntimeError(
+            "Cannot connect to ESP32-CAM over USB Serial. Check USB cable and ESP32_CAM_URL=serial."
+        )
+
+    def capture_serial(self) -> Image.Image:
+        """Capture one JPEG frame from ESP32-CAM over USB Serial."""
+        with self._capture_lock:
+            conn = self._open_serial_port()
+            try:
+                jpeg_bytes = _read_serial_jpeg_frame(conn, timeout_s=3.0)
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._serial_conn = None
+                raise
+        img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+        with self._frame_lock:
+            self._latest_frame = img
+            self._last_frame_time = time.time()
+        return img
+
     def _background_frame_fetcher(self) -> None:
         """Continuously cache latest frame from ESP32-CAM into RAM for 0ms access."""
         http_client = self.session if self.session else _requests
         consecutive_failures = 0
 
         while self._bg_running:
+            if self._use_serial:
+                try:
+                    self.capture_serial()
+                    consecutive_failures = 0
+                    time.sleep(ESP32_POLL_INTERVAL)
+                except Exception:
+                    consecutive_failures += 1
+                    time.sleep(1.0)
+                continue
+
             if not self.esp32_url:
                 self._refresh_esp32_url()
                 if not self.esp32_url:
@@ -375,6 +517,17 @@ class VisionModule:
 
     def check_camera(self) -> bool:
         """Check whether the configured camera source is available."""
+        if self._use_serial:
+            for _ in range(8):
+                with self._frame_lock:
+                    if self._latest_frame is not None:
+                        return True
+                time.sleep(0.15)
+            try:
+                self.capture_serial()
+                return True
+            except Exception:
+                return False
         if self._use_esp32:
             # First check if the background RAM frame buffer has captured a frame
             for _ in range(12):
@@ -399,14 +552,15 @@ class VisionModule:
                 return frame
             return self.frame_to_pil(frame)
 
-        # For ESP32-CAM Smart Glasses hardware:
-        if self._use_esp32:
+        # For ESP32-CAM Smart Glasses hardware (USB Serial or Wi-Fi HTTP):
+        if self._use_serial or self._use_esp32:
             with self._frame_lock:
                 # If cached frame is available and less than 15s old, return instantly (0ms)
                 if self._latest_frame is not None and (time.time() - self._last_frame_time) < 15.0:
                     return self._latest_frame
 
-            # If cache is empty or stale, perform direct fetch
+            if self._use_serial:
+                return self.capture_serial()
             return self.capture_esp32()
 
         # Local webcam mode (when ESP32 is not configured)

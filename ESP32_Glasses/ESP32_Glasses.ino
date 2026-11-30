@@ -393,7 +393,12 @@ void startCameraServer() {
 void setup() {
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0); // disable brownout detector
 
+#if ENABLE_USB_SERIAL_CAM
+  Serial.begin(USB_CAM_BAUD_RATE);
+  Serial.setTimeout(200);
+#else
   Serial.begin(115200);
+#endif
   Serial.setDebugOutput(false);
 
 #ifdef FLASH_LED_PIN
@@ -406,6 +411,7 @@ void setup() {
     while (true) delay(1000);
   }
 
+#if ENABLE_WIFI
   if (!initWiFi()) {
     Serial.println("Halting: WiFi connection failed. Check credentials.");
     while (true) delay(1000);
@@ -419,9 +425,50 @@ void setup() {
   Serial.println("  /         -> demo page");
   Serial.println("  :81/stream-> live MJPEG stream");
   Serial.println("  /capture  -> single JPEG snapshot");
+#else
+  WiFi.mode(WIFI_OFF); // Keep Wi-Fi code intact, just turned off for wired USB mode
+#endif
+
+#if ENABLE_USB_SERIAL_CAM
+  Serial.println("ARGUS_USB_CAM_READY");
+#endif
+}
+
+static void handleSerialCaptureCommand() {
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) {
+    Serial.println("ERR:CAPTURE_FAILED");
+    return;
+  }
+  const uint8_t magic[4] = {'A', 'G', 'J', 'P'};
+  uint32_t len = static_cast<uint32_t>(fb->len);
+  uint8_t lenBytes[4] = {
+    static_cast<uint8_t>(len & 0xFF),
+    static_cast<uint8_t>((len >> 8) & 0xFF),
+    static_cast<uint8_t>((len >> 16) & 0xFF),
+    static_cast<uint8_t>((len >> 24) & 0xFF)
+  };
+  Serial.write(magic, 4);
+  Serial.write(lenBytes, 4);
+  Serial.write(fb->buf, fb->len);
+  Serial.flush();
+  esp_camera_fb_return(fb);
 }
 
 void loop() {
+#if ENABLE_USB_SERIAL_CAM
+  if (Serial.available()) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    if (cmd == "PING") {
+      Serial.println("ARGUS_CAM_OK");
+    } else if (cmd == "CAPTURE") {
+      handleSerialCaptureCommand();
+    }
+  }
+  delay(5);
+#else
   // Server runs in its own task; nothing needed here.
   delay(10000);
+#endif
 }

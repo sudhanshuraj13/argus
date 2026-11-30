@@ -165,3 +165,32 @@ def test_fastapi_distance_and_voice_trigger_wire_world_state_and_pipecat(monkeyp
             ai_assistant.set_pipecat_runtime(prev_runtime)
             ai_assistant.assistant_engine = None
     _ = pipecat_agent
+
+
+def test_serial_camera_protocol_parses_agjp_frame() -> None:
+    import io
+    import struct
+    from vision import SERIAL_CAM_MAGIC, _read_serial_jpeg_frame
+
+    fake_jpeg = b"\xff\xd8\xff\xe0" + b"JFIF_PAYLOAD_" * 12 + b"\xff\xd9"
+    # Simulate stray boot log bytes before AGJP header + length + JPEG
+    stream = io.BytesIO(b"boot ok\n" + SERIAL_CAM_MAGIC + struct.pack("<I", len(fake_jpeg)) + fake_jpeg)
+    written: list[bytes] = []
+
+    class _FakeSerial:
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            written.append(data)
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+        def read(self, n: int = 1) -> bytes:
+            return stream.read(n)
+
+    decoded = _read_serial_jpeg_frame(_FakeSerial(), timeout_s=1.0)
+    assert written == [b"CAPTURE\n"]
+    assert decoded == fake_jpeg

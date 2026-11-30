@@ -5,6 +5,13 @@
 // ARGUS ESP32 SMART GLASSES - CONFIGURATION & TESTING SETUP
 // ======================================================
 
+// -------------------- Transport Mode --------------------
+// Set ENABLE_WIFI to 0 for wired USB-Serial camera mode (no Wi-Fi drops),
+// or 1 to re-enable Wi-Fi + mDNS HTTP /capture & /stream.
+#define ENABLE_WIFI           0
+#define ENABLE_USB_SERIAL_CAM 1
+#define USB_CAM_BAUD_RATE     921600
+
 // -------------------- Wi-Fi --------------------
 // Change these to your Wi-Fi or Mobile Hotspot details.
 // IMPORTANT: ESP32-CAM only supports 2.4 GHz Wi-Fi networks!
