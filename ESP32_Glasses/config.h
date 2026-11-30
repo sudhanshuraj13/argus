@@ -10,7 +10,7 @@
 // or 1 to re-enable Wi-Fi + mDNS HTTP /capture & /stream.
 #define ENABLE_WIFI           0
 #define ENABLE_USB_SERIAL_CAM 1
-#define USB_CAM_BAUD_RATE     921600
+#define USB_CAM_BAUD_RATE     460800
 
 // -------------------- Wi-Fi --------------------
 // Change these to your Wi-Fi or Mobile Hotspot details.

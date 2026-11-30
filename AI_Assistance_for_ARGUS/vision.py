@@ -48,7 +48,7 @@ except ImportError:
     SERIAL_AVAILABLE = False
 
 SERIAL_CAM_MAGIC = b"AGJP"
-SERIAL_CAM_BAUD = 921600
+SERIAL_CAM_BAUD = 460800
 
 
 def _read_exact(ser, size: int, deadline: float) -> bytes:
