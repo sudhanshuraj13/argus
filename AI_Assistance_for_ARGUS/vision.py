@@ -48,7 +48,7 @@ except ImportError:
     SERIAL_AVAILABLE = False
 
 SERIAL_CAM_MAGIC = b"AGJP"
-SERIAL_CAM_BAUD = 460800
+SERIAL_CAM_BAUD = 115200
 
 
 def _read_exact(ser, size: int, deadline: float) -> bytes:
@@ -223,7 +223,7 @@ class VisionModule:
             candidates.extend(p.device for p in ports)
 
         for port in candidates:
-            for baud in (SERIAL_CAM_BAUD, 115200):
+            for baud in (SERIAL_CAM_BAUD, 460800):
                 try:
                     conn = _serial.Serial()
                     conn.port = port
@@ -235,8 +235,7 @@ class VisionModule:
                     # Safe ESP32-CAM-MB order: release RTS (GPIO0=1) BEFORE DTR (EN=1)
                     conn.rts = False
                     conn.dtr = False
-                    time.sleep(0.25)
-                    conn.reset_input_buffer()
+                    time.sleep(0.35)
                     reply = b""
                     for attempt in range(3):
                         if attempt == 2 and not reply:
@@ -245,8 +244,7 @@ class VisionModule:
                             conn.dtr = True
                             time.sleep(0.08)
                             conn.dtr = False
-                            time.sleep(1.4)
-                            conn.reset_input_buffer()
+                            time.sleep(1.5)
                         conn.write(b"PING\n")
                         conn.flush()
                         deadline = time.monotonic() + 0.6
