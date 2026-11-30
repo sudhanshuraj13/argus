@@ -390,6 +390,8 @@ void startCameraServer() {
 // =====================================================================
 // 10. SETUP / LOOP -------------------------------------------------------
 // =====================================================================
+static bool cameraReady = false;
+
 void setup() {
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0); // disable brownout detector
 
@@ -406,25 +408,27 @@ void setup() {
   digitalWrite(FLASH_LED_PIN, LOW); // off by default
 #endif
 
-  if (!initCamera()) {
-    Serial.println("Halting: camera init failed. Check wiring / model.");
-    while (true) delay(1000);
+  cameraReady = initCamera();
+  if (!cameraReady) {
+    Serial.println("ERR:CAMERA_INIT_FAILED");
   }
 
 #if ENABLE_WIFI
-  if (!initWiFi()) {
-    Serial.println("Halting: WiFi connection failed. Check credentials.");
-    while (true) delay(1000);
+  if (cameraReady) {
+    if (!initWiFi()) {
+      Serial.println("Halting: WiFi connection failed. Check credentials.");
+      while (true) delay(1000);
+    }
+
+    startCameraServer();
+
+    Serial.print("Ready! Open: http://");
+    Serial.println(WiFi.localIP());
+    Serial.println("  mDNS      -> http://argus-cam.local");
+    Serial.println("  /         -> demo page");
+    Serial.println("  :81/stream-> live MJPEG stream");
+    Serial.println("  /capture  -> single JPEG snapshot");
   }
-
-  startCameraServer();
-
-  Serial.print("Ready! Open: http://");
-  Serial.println(WiFi.localIP());
-  Serial.println("  mDNS      -> http://argus-cam.local");
-  Serial.println("  /         -> demo page");
-  Serial.println("  :81/stream-> live MJPEG stream");
-  Serial.println("  /capture  -> single JPEG snapshot");
 #else
   WiFi.mode(WIFI_OFF); // Keep Wi-Fi code intact, just turned off for wired USB mode
 #endif
@@ -435,6 +439,13 @@ void setup() {
 }
 
 static void handleSerialCaptureCommand() {
+  if (!cameraReady) {
+    cameraReady = initCamera();
+    if (!cameraReady) {
+      Serial.println("ERR:CAMERA_INIT_FAILED");
+      return;
+    }
+  }
   camera_fb_t *fb = esp_camera_fb_get();
   if (!fb) {
     Serial.println("ERR:CAPTURE_FAILED");
@@ -461,7 +472,7 @@ void loop() {
     String cmd = Serial.readStringUntil('\n');
     cmd.trim();
     if (cmd == "PING") {
-      Serial.println("ARGUS_CAM_OK");
+      Serial.println(cameraReady ? "ARGUS_CAM_OK" : "ERR:CAMERA_INIT_FAILED");
     } else if (cmd == "CAPTURE") {
       handleSerialCaptureCommand();
     }

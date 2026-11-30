@@ -223,39 +223,57 @@ class VisionModule:
             candidates.extend(p.device for p in ports)
 
         for port in candidates:
-            try:
-                conn = _serial.Serial()
-                conn.port = port
-                conn.baudrate = SERIAL_CAM_BAUD
-                conn.timeout = 0.25
-                conn.dtr = False
-                conn.rts = False
-                conn.open()
-                # Give ESP32-CAM-MB CH340 a brief moment if Linux toggled DTR on open
-                time.sleep(0.35)
-                conn.reset_input_buffer()
-                reply = b""
-                for _ in range(4):
-                    conn.write(b"PING\n")
-                    conn.flush()
-                    deadline = time.monotonic() + 0.7
-                    while time.monotonic() < deadline:
-                        line = conn.readline()
-                        if line:
-                            reply += line
-                            if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply:
-                                break
-                    if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply:
-                        break
-                if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply or self._serial_port_hint:
-                    self._serial_conn = conn
-                    print(f"    [Vision] Connected to ESP32-CAM over USB Serial at {port} ({SERIAL_CAM_BAUD} baud)")
-                    return conn
-                print(f"    [Vision] Serial probe {port} got unexpected reply: {reply!r}")
-                conn.close()
-            except Exception as exc:
-                print(f"    [Vision] Serial probe {port} failed: {exc}")
-                continue
+            for baud in (SERIAL_CAM_BAUD, 115200):
+                try:
+                    conn = _serial.Serial()
+                    conn.port = port
+                    conn.baudrate = baud
+                    conn.timeout = 0.25
+                    conn.dsrdtr = False
+                    conn.rtscts = False
+                    conn.open()
+                    # Safe ESP32-CAM-MB order: release RTS (GPIO0=1) BEFORE DTR (EN=1)
+                    conn.rts = False
+                    conn.dtr = False
+                    time.sleep(0.25)
+                    conn.reset_input_buffer()
+                    reply = b""
+                    for attempt in range(3):
+                        if attempt == 2 and not reply:
+                            # Pulse clean hardware reset into normal flash boot (GPIO0=1, EN pulse)
+                            conn.rts = False
+                            conn.dtr = True
+                            time.sleep(0.08)
+                            conn.dtr = False
+                            time.sleep(1.4)
+                            conn.reset_input_buffer()
+                        conn.write(b"PING\n")
+                        conn.flush()
+                        deadline = time.monotonic() + 0.6
+                        while time.monotonic() < deadline:
+                            line = conn.readline()
+                            if line:
+                                reply += line
+                                if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply:
+                                    break
+                        if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply or b"ERR:CAMERA_INIT_FAILED" in reply:
+                            break
+                    if b"ERR:CAMERA_INIT_FAILED" in reply:
+                        conn.close()
+                        raise RuntimeError(
+                            f"ESP32-CAM responded on {port}, but OV2640 camera init failed (check ribbon cable)."
+                        )
+                    if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply or self._serial_port_hint:
+                        self._serial_conn = conn
+                        print(f"    [Vision] Connected to ESP32-CAM over USB Serial at {port} ({baud} baud)")
+                        return conn
+                    print(f"    [Vision] Serial probe {port}@{baud} got unexpected reply: {reply!r}")
+                    conn.close()
+                except RuntimeError:
+                    raise
+                except Exception as exc:
+                    print(f"    [Vision] Serial probe {port}@{baud} failed: {exc}")
+                    continue
 
         raise RuntimeError(
             "Cannot connect to ESP32-CAM over USB Serial. Check USB cable and ESP32_CAM_URL=serial."
