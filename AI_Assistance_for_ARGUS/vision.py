@@ -224,24 +224,37 @@ class VisionModule:
 
         for port in candidates:
             try:
-                conn = _serial.Serial(port, baudrate=SERIAL_CAM_BAUD, timeout=0.2)
+                conn = _serial.Serial()
+                conn.port = port
+                conn.baudrate = SERIAL_CAM_BAUD
+                conn.timeout = 0.25
+                conn.dtr = False
+                conn.rts = False
+                conn.open()
+                # Give ESP32-CAM-MB CH340 a brief moment if Linux toggled DTR on open
+                time.sleep(0.35)
                 conn.reset_input_buffer()
-                conn.write(b"PING\n")
-                conn.flush()
-                deadline = time.monotonic() + 1.0
                 reply = b""
-                while time.monotonic() < deadline:
-                    line = conn.readline()
-                    if line:
-                        reply += line
-                        if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply:
-                            break
+                for _ in range(4):
+                    conn.write(b"PING\n")
+                    conn.flush()
+                    deadline = time.monotonic() + 0.7
+                    while time.monotonic() < deadline:
+                        line = conn.readline()
+                        if line:
+                            reply += line
+                            if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply:
+                                break
+                    if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply:
+                        break
                 if b"ARGUS_CAM_OK" in reply or b"ARGUS_USB_CAM_READY" in reply or self._serial_port_hint:
                     self._serial_conn = conn
                     print(f"    [Vision] Connected to ESP32-CAM over USB Serial at {port} ({SERIAL_CAM_BAUD} baud)")
                     return conn
+                print(f"    [Vision] Serial probe {port} got unexpected reply: {reply!r}")
                 conn.close()
-            except Exception:
+            except Exception as exc:
+                print(f"    [Vision] Serial probe {port} failed: {exc}")
                 continue
 
         raise RuntimeError(
