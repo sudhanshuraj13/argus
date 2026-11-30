@@ -123,6 +123,7 @@ class VisionModule:
         self._latest_frame: Optional[Image.Image] = None
         self._last_frame_time: float = 0.0
         self._frame_lock = threading.Lock()
+        self._capture_lock = threading.Lock()
         self._bg_running = True
         self._bg_thread = None
 
@@ -148,7 +149,8 @@ class VisionModule:
 
             capture_url = f"{self.esp32_url}/capture"
             try:
-                resp = http_client.get(capture_url, timeout=(2.5, 4.5))
+                with self._capture_lock:
+                    resp = http_client.get(capture_url, timeout=(3.0, 8.0))
                 if resp.status_code == 200 and len(resp.content) > 100:
                     img = Image.open(io.BytesIO(resp.content)).convert("RGB")
                     with self._frame_lock:
@@ -181,6 +183,13 @@ class VisionModule:
             preferred = "" if self._configured_esp32_url.lower() == "auto" else self._configured_esp32_url
             found = self.discover_esp32(preferred_url=preferred)
             if found:
+                if found.startswith("http://argus-cam.local"):
+                    try:
+                        resolved_ip = socket.gethostbyname("argus-cam.local")
+                        if resolved_ip:
+                            found = f"http://{resolved_ip}"
+                    except OSError:
+                        pass
                 if found != self.esp32_url:
                     print(f"    [Vision] Discovered ESP32-CAM at {found}")
                 self.esp32_url = found
@@ -210,7 +219,8 @@ class VisionModule:
             capture_url = f"{self.esp32_url}/capture"
             for attempt in range(1, self._ESP32_MAX_RETRIES + 1):
                 try:
-                    resp = http_client.get(capture_url, timeout=(3.0, 6.0))
+                    with self._capture_lock:
+                        resp = http_client.get(capture_url, timeout=(3.0, 10.0))
                     resp.raise_for_status()
                     if len(resp.content) > 100:
                         img = Image.open(io.BytesIO(resp.content)).convert("RGB")
