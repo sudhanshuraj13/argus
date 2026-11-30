@@ -51,6 +51,12 @@
 // =====================================================================
 // 1. USER CONFIG  ------------------------------------------------------
 // =====================================================================
+// Set ENABLE_WIFI to 0 for wired USB-Serial camera mode (no Wi-Fi drops),
+// or 1 to re-enable Wi-Fi + mDNS HTTP /capture & /stream.
+#define ENABLE_WIFI           0
+#define ENABLE_USB_SERIAL_CAM 1
+#define USB_CAM_BAUD_RATE     115200
+
 #define WIFI_SSID       "Poco M7 Pro"
 #define WIFI_PASSWORD   "gurkirat1234"
 
